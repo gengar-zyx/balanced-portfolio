@@ -7,12 +7,14 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY bp_api bp_api
 COPY bp_ingest bp_ingest
+COPY bp_etl bp_etl
 COPY ddl ddl
 
 FROM docker.m.daocloud.io/library/node:22-bookworm-slim AS web-build
 WORKDIR /app/web
 ARG BP_API_BASE=http://api:8000
-ENV BP_API_BASE=${BP_API_BASE}
+ARG BP_SITE_URL
+ENV BP_API_BASE=${BP_API_BASE} BP_SITE_URL=${BP_SITE_URL}
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --legacy-peer-deps
 COPY web/ ./

@@ -1,6 +1,7 @@
 # Balanced Portfolio - 数据落库/增量更新 + 量化引擎 + API 依赖
 # Python 3.11 - 3.14 兼容
-akshare>=1.16.0
+# 锁定 akshare：1.19+ 移除了 btc_cme_sina 使用的 futures_foreign_hist（生产/本地=1.18.x）
+akshare==1.18.79
 pandas>=2.2.0
 psycopg[binary]>=3.2.0
 psycopg_pool>=3.2.0
@@ -30,6 +31,8 @@ pyotp>=2.9.0
 
 # 测试(开发)
 pytest>=8.0.0
+# starlette TestClient 在 2026 版 Starlette 中改为依赖 httpx2（CI/本地测试必需）
+httpx2>=2.16.0
 
 # MCP protocol (official Python SDK, stable v1 API)
 mcp==1.29.1

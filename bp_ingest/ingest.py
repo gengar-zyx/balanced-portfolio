@@ -63,12 +63,13 @@ def _needs_post_close_refresh(
     source: str,
     today: date,
     *,
+    adjust: str = "bfq",
     now: datetime | None = None,
 ) -> bool:
     """今日已收盘确认, 但库中今日行仍是 15:10 前写入 → 必须重拉覆盖。"""
     if not is_trade_date_close_confirmed(today, now=now, today=today):
         return False
-    updated_at = db.get_quote_updated_at(conn, symbol, source, today)
+    updated_at = db.get_quote_updated_at(conn, symbol, source, today, adjust)
     if updated_at is None:
         return False
     deadline = close_confirm_deadline(today)
@@ -96,6 +97,10 @@ class SyncResult:
     status: str  # ok / skip / error
     rows: int = 0
     detail: str = ""
+    # 本次拉取是否推进了库中原始表最新日(fetch_max > 库中 last_trade_date, 新品种首拉视为推进)。
+    # 仅供 run() 收尾决定是否对该资产做 with_count=True 行数重算(Task 4 COUNT 分级);
+    # 纯修订重拉(收盘覆盖/回看窗口重叠)不推进 → False, 不付 COUNT 代价。
+    advanced: bool = False
 
 
 def _to_decimal(value) -> Optional[Decimal]:
@@ -134,7 +139,7 @@ def _compute_pct_change(
     return df
 
 
-def _build_rows(df: pd.DataFrame, cfg: ConfigRow) -> list[QuoteRow]:
+def _build_rows(df: pd.DataFrame, cfg: ConfigRow, adjust: str = "bfq") -> list[QuoteRow]:
     rows: list[QuoteRow] = []
     for r in df.itertuples(index=False):
         rows.append(
@@ -152,9 +157,22 @@ def _build_rows(df: pd.DataFrame, cfg: ConfigRow) -> list[QuoteRow]:
                 amount=_to_decimal(r.amount),
                 turnover_rate=_to_decimal(r.turnover_rate),
                 pct_change=_to_decimal(r.pct_change),
+                adjust=adjust,
             )
         )
     return rows
+
+
+
+_ADJUST_LABEL = {"bfq": "不复权", "qfq": "前复权", "hfq": "后复权"}
+
+
+def _adjust_modes(cfg: ConfigRow) -> tuple[str, ...]:
+    """该资产需要抓取的口径；股票默认 bfq/qfq/hfq，指数与 ETF 由配置指定。"""
+    modes = tuple(mode for mode in (cfg.adjust_modes or ()) if mode)
+    if not modes:
+        modes = (cfg.adjust or "bfq",)
+    return modes
 
 
 def _sync_one(
@@ -166,10 +184,49 @@ def _sync_one(
     *,
     now: datetime | None = None,
 ) -> SyncResult:
+    """按 adjust_modes 抓取全部口径；单口径失败不影响其他口径。"""
+    modes = _adjust_modes(cfg)
+    if len(modes) == 1:
+        return _sync_one_mode(conn, cfg, cal, app, today, adjust=modes[0], now=now)
+
+    results: list[SyncResult] = []
+    for mode in modes:
+        try:
+            results.append(
+                _sync_one_mode(conn, cfg, cal, app, today, adjust=mode, now=now)
+            )
+        except Exception as exc:  # noqa: BLE001 - 单口径失败降级
+            results.append(
+                SyncResult(cfg.symbol, cfg.source, "error", 0, f"{mode}: {exc}")
+            )
+
+    ok = [r for r in results if r.status in ("ok", "stale")]
+    rows = sum(r.rows for r in ok)
+    advanced = any(r.advanced for r in ok)
+    detail = " / ".join(
+        f"{_ADJUST_LABEL.get(mode, mode)} {r.rows}行" for mode, r in zip(modes, results)
+    )
+    if ok:
+        status = "stale" if any(r.status == "stale" for r in results) else "ok"
+        return SyncResult(cfg.symbol, cfg.source, status, rows, detail, advanced)
+    first_error = next((r.detail for r in results if r.status == "error"), "全部口径失败")
+    return SyncResult(cfg.symbol, cfg.source, "error", 0, first_error)
+
+
+def _sync_one_mode(
+    conn,
+    cfg: ConfigRow,
+    cal: TradingCalendar,
+    app: AppConfig,
+    today: date,
+    *,
+    adjust: str = "bfq",
+    now: datetime | None = None,
+) -> SyncResult:
     adapter = get_adapter(cfg.source)
     wall = now_cst(now)
 
-    last_date = db.get_last_trade_date(conn, cfg.symbol, cfg.source)
+    last_date = db.get_last_trade_date(conn, cfg.symbol, cfg.source, adjust)
     expected_latest = cal.confirmed_expected_latest(today, app.lag_days, now=wall)
 
     # 今日行若写于收盘确认前(盘中脏 close), 不论 lag_days 是否把 expected 挡在 T-1,
@@ -177,7 +234,9 @@ def _sync_one(
     force_refresh = (
         last_date is not None
         and last_date == today
-        and _needs_post_close_refresh(conn, cfg.symbol, cfg.source, today, now=wall)
+        and _needs_post_close_refresh(
+            conn, cfg.symbol, cfg.source, today, adjust=adjust, now=wall
+        )
     )
     if force_refresh:
         logger.info(
@@ -207,13 +266,25 @@ def _sync_one(
         return SyncResult(cfg.symbol, cfg.source, "skip", 0, "窗口为空")
 
     # 函数内重试(带随机指数退避+抖动), 抗东财偶发断连/限流; 次数与退避上限由 config 控制
+    # 多源降级锚点: 库中最后收盘(主源口径)。主源整段失败时用它把降级源重锚到主源口径,
+    # 避免混入腾讯 hfq 的单位净值口径绝对价污染收益序列(见 sources.py fetch_with_fallback)。
+    anchor_close = None
+    if last_date is not None:
+        ac = db.get_close_at(conn, cfg.symbol, cfg.source, last_date, adjust)
+        anchor_close = float(ac) if ac is not None else None
+
     @retry(
         stop=stop_after_attempt(app.max_retries),
         wait=wait_random_exponential(multiplier=1, max=60),
         reraise=True,
     )
     def _fetch() -> pd.DataFrame:
-        return fetch_with_fallback(cfg.source, cfg.symbol, start, end, cfg.extra_params)
+        extra = dict(cfg.extra_params or {})
+        extra["adjust"] = adjust
+        return fetch_with_fallback(
+            cfg.source, cfg.symbol, start, end, extra,
+            anchor_close=anchor_close, anchor_date=last_date,
+        )
 
     df = _fetch()
     df = _drop_unconfirmed_today_bars(df, today, now=wall)
@@ -224,6 +295,9 @@ def _sync_one(
 
     # —— 陈旧探测: 让 yfinance 等源的静默陈旧可见 (不改变 upsert 行为, 照常写入 fetch 到的行) ——
     fetch_max = df["trade_date"].max()
+    # 是否推进原始表最新日: 新品种首拉(last_date 为空)或 fetch 超越库中最新日。
+    # 用于 run() 收尾的 with_count=True 行数重算门控(每天每资产最多一轮, 代价可接受)。
+    advanced = last_date is None or fetch_max > last_date
     stale = False
     stale_note = ""
     if last_date is not None and fetch_max <= last_date:
@@ -237,10 +311,12 @@ def _sync_one(
     if stale:
         logger.warning("STALE %s@%s: %s", cfg.symbol, cfg.source, stale_note)
 
-    prev_close = db.get_prev_close(conn, cfg.symbol, cfg.source, df["trade_date"].min())
+    prev_close = db.get_prev_close(
+        conn, cfg.symbol, cfg.source, df["trade_date"].min(), adjust
+    )
     df = _compute_pct_change(df, prev_close, adapter.provides_pct)
 
-    rows = _build_rows(df, cfg)
+    rows = _build_rows(df, cfg, adjust)
     n = db.upsert_quotes(conn, rows)
 
     # 新品种(原 start_date 为空)首拉成功 -> 回写真实最早日期
@@ -252,7 +328,9 @@ def _sync_one(
         detail = f"收盘重拉 {detail}"
     if stale:
         detail = f"[STALE] {stale_note} | {detail}"
-    return SyncResult(cfg.symbol, cfg.source, "stale" if stale else "ok", n, detail)
+    return SyncResult(
+        cfg.symbol, cfg.source, "stale" if stale else "ok", n, detail, advanced
+    )
 
 
 def run(
@@ -413,6 +491,24 @@ def run(
                         except Exception as exc:  # noqa: BLE001
                             conn.rollback()
                             logger.warning("crypto 相关性重算失败: %s", exc)
+
+        # Task 4 COUNT 分级: 仅对「本次拉数推进了原始表最新日」的资产重算 raw_rows/clean_rows。
+        # COUNT(*) 扫 hypertable 分区, 逐资产全量校准只在数据真实前进时发生(每天每资产最多一轮);
+        # 未推进(纯修订重拉/收盘覆盖/skip)不付该代价, 其状态行由下方 refresh_all_asset_status
+        # 以 with_count=False 仅推进日期。refresh_clean=True 时位于 rebuild_clean 之后;
+        # False 时为 sync 收尾即时重算——计数均反映 clean 表当下真实状态;
+        # 单资产失败只回滚自身, 不阻断 ingest 整轮; bp_api 不可用时降级跳过(与清洗钩子同策略)。
+        for r in results:
+            if not r.advanced:
+                continue
+            try:
+                from bp_api.repositories import refresh_asset_status
+
+                refresh_asset_status(conn, r.symbol, r.source, with_count=True)
+                conn.commit()
+            except Exception as exc:  # noqa: BLE001
+                conn.rollback()
+                logger.warning("行数重算失败 %s@%s: %s", r.symbol, r.source, exc)
 
         if refresh_clean:
             try:

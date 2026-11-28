@@ -139,6 +139,62 @@ def test_protocol_sdk_roundtrip_and_auth_isolation(monkeypatch):
     asyncio.run(run())
 
 
+def test_modern_discovery_falls_back_without_bypassing_transport_guards(monkeypatch):
+    monkeypatch.setenv('BP_MCP_ALLOWED_HOSTS', 'localhost,localhost:*')
+    monkeypatch.setenv('BP_MCP_ALLOWED_ORIGINS', 'http://localhost:3000')
+
+    def authenticate(token):
+        if token == 'read-token':
+            return AgentIdentity(1, 'read', frozenset({'read'}))
+        raise HTTPException(401)
+
+    monkeypatch.setattr(mcp_server, 'authenticate_token', authenticate)
+
+    async def run():
+        manager, endpoint = mcp_server.create_mcp()
+        transport = httpx.ASGITransport(app=endpoint)
+        headers = {'Authorization': 'Bearer read-token', 'Accept': 'application/json',
+                   'MCP-Protocol-Version': '2026-07-28'}
+        async with manager.run():
+            async with httpx.AsyncClient(transport=transport, base_url='http://localhost') as client:
+                for request_id in (0, 'discovery-check'):
+                    request = {'jsonrpc': '2.0', 'id': request_id,
+                               'method': 'server/discover', 'params': {}}
+                    response = await client.post('/mcp', headers=headers, json=request)
+                    assert response.status_code == 200
+                    assert response.json() == {'jsonrpc': '2.0', 'id': request_id,
+                        'error': {'code': -32601, 'message': 'Method not found'}}
+                    assert response.headers['cache-control'] == 'no-store'
+
+                request = {'jsonrpc': '2.0', 'id': 0, 'method': 'server/discover'}
+                for authorization in (None, 'Bearer invalid'):
+                    denied_headers = {k: v for k, v in headers.items() if k != 'Authorization'}
+                    if authorization:
+                        denied_headers['Authorization'] = authorization
+                    response = await client.post('/mcp', headers=denied_headers, json=request)
+                    assert response.status_code == 401
+                response = await client.post('http://evil.example/mcp', headers=headers, json=request)
+                assert response.status_code == 421
+                response = await client.post('/mcp', headers={**headers, 'Origin': 'https://evil.example'}, json=request)
+                assert response.status_code == 403
+                response = await client.post('/mcp', headers={**headers, 'Content-Type': 'text/plain'},
+                                             content=json.dumps(request))
+                assert response.status_code == 400
+
+                # The same endpoint must remain usable after the modern probe.
+                legacy_headers = {'Authorization': 'Bearer read-token'}
+                async with httpx.AsyncClient(transport=transport, headers=legacy_headers) as legacy:
+                    async with streamable_http_client('http://localhost/mcp', http_client=legacy) as (read, write, _):
+                        async with ClientSession(read, write) as session:
+                            initialized = await session.initialize()
+                            assert initialized.protocolVersion == '2025-11-25'
+                            listing = await session.list_tools()
+                            expected = {name for name, tool in t.TOOLS.items()
+                                        if tool.scopes.issubset({'read'})}
+                            assert {tool.name for tool in listing.tools} == expected
+    asyncio.run(run())
+
+
 def test_otc_chart_projection_and_dates():
     result={'price':100,'greeks':{'delta':.1},'chart':{
         'dates':['2024-01-01','2024-01-02'],'underlying':[10,20],'pnl':[1,2],

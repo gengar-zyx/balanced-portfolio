@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import bcrypt
 import jwt
 import pyotp
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 from . import cache
 from . import db
@@ -24,6 +24,7 @@ class UserContext:
     email: str
     role: str
     is_admin: bool
+    can_manage_assets: bool = False
 
 
 # ---------------------------------------------------------------------
@@ -116,13 +117,29 @@ def get_user_by_email(email: str) -> Optional[UserContext]:
                 row = cur.fetchone()
                 if row and row[3] == "active":
                     role = "admin" if is_super_admin(row[1]) else row[2]
-                    return UserContext(row[0], row[1], role, role == "admin")
+                    can_manage_assets = _user_can_manage_assets(conn, row[0], role)
+                    return UserContext(row[0], row[1], role, role == "admin", can_manage_assets)
             cur.execute("SELECT email FROM bp_admin_user WHERE email=%s", (email,))
             row = cur.fetchone()
             if row:
                 role = "admin" if is_super_admin(email) else "user"
                 return UserContext(None, email, role, role == "admin")
     return None
+
+
+def _user_can_manage_assets(conn, user_id: int, role: str) -> bool:
+    """资产编辑权: 管理员恒有; 普通用户读 bp_user.can_manage_assets(DDL 34 后存在)。"""
+    if role == "admin":
+        return True
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT can_manage_assets FROM bp_user WHERE user_id=%s", (user_id,)
+            )
+            row = cur.fetchone()
+            return bool(row and row[0])
+    except Exception:  # noqa: BLE001 - 列不存在(未跑 DDL)降级为仅管理员
+        return False
 
 
 # ---------------------------------------------------------------------
@@ -270,10 +287,11 @@ def list_users() -> list[dict]:
             if _has_bp_user(conn):
                 cur.execute(
                     """SELECT u.email, u.created_at, u.role, u.status, u.portfolio_limit,
-                              COUNT(p.portfolio_id) FILTER (WHERE p.is_demo = FALSE) AS portfolio_count
+                              COUNT(p.portfolio_id) FILTER (WHERE p.is_demo = FALSE) AS portfolio_count,
+                              u.can_manage_assets
                        FROM bp_user u
                        LEFT JOIN bp_portfolio p ON p.owner_user_id = u.user_id
-                       GROUP BY u.user_id, u.email, u.created_at, u.role, u.status, u.portfolio_limit
+                       GROUP BY u.user_id, u.email, u.created_at, u.role, u.status, u.portfolio_limit, u.can_manage_assets
                        ORDER BY u.created_at ASC""",
                 )
                 rows = cur.fetchall()
@@ -286,6 +304,7 @@ def list_users() -> list[dict]:
                         "portfolio_limit": None if (is_super_admin(r[0]) or r[2] == "admin") else r[4],
                         "portfolio_count": int(r[5] or 0),
                         "is_super_admin": is_super_admin(r[0]) or r[2] == "admin",
+                        "can_manage_assets": bool(r[6]) or is_super_admin(r[0]) or r[2] == "admin",
                     }
                     for r in rows
                 ]
@@ -301,7 +320,12 @@ def list_users() -> list[dict]:
     ]
 
 
-def create_user(email: str, password: str) -> None:
+def create_user(
+    email: str,
+    password: str,
+    portfolio_limit: Optional[int] = 3,
+    can_manage_assets: bool = False,
+) -> None:
     email = email.strip().lower()
     if not email or not password:
         raise HTTPException(400, "邮箱与密码不能为空")
@@ -311,9 +335,9 @@ def create_user(email: str, password: str) -> None:
         with conn.cursor() as cur:
             if _has_bp_user(conn):
                 cur.execute(
-                    """INSERT INTO bp_user (email, password_hash, role, status)
-                       VALUES (%s,%s,'user','active')""",
-                    (email, hash_password(password)),
+                    """INSERT INTO bp_user (email, password_hash, role, status, portfolio_limit, can_manage_assets)
+                       VALUES (%s,%s,'user','active',%s,%s)""",
+                    (email, hash_password(password), portfolio_limit, can_manage_assets),
                 )
             cur.execute(
                 "INSERT INTO bp_admin_user (email, password_hash) VALUES (%s, %s) ON CONFLICT DO NOTHING",
@@ -322,11 +346,24 @@ def create_user(email: str, password: str) -> None:
         conn.commit()
 
 
-def update_user(email: str, portfolio_limit: Optional[int] = None, status: Optional[str] = None) -> dict:
+# 哨兵: update_user 参数未传(不改)与显式 None(写入 NULL)的区分
+_UNSET = object()
+
+
+def update_user(
+    email: str,
+    portfolio_limit: Optional[int] | object = _UNSET,
+    status: Optional[str] = None,
+    can_manage_assets: Optional[bool] = None,
+) -> dict:
     email = email.strip().lower()
     if is_super_admin(email):
         raise HTTPException(400, "不能修改超级管理员限制")
-    if portfolio_limit is None and status is None:
+    if (
+        portfolio_limit is _UNSET
+        and status is None
+        and can_manage_assets is None
+    ):
         raise HTTPException(400, "未提供可更新字段")
     with db.get_conn() as conn:
         if not _has_bp_user(conn):
@@ -336,22 +373,34 @@ def update_user(email: str, portfolio_limit: Optional[int] = None, status: Optio
             row = cur.fetchone()
             if row is None:
                 raise HTTPException(404, "用户不存在")
-            current_limit = int(row[0])
-            if portfolio_limit is not None:
-                if portfolio_limit < 0:
+            current_limit = None if row[0] is None else int(row[0])
+            if portfolio_limit is not _UNSET:
+                # 显式 None = 无限(NULL); 数值 = 上限
+                if portfolio_limit is not None and portfolio_limit < 0:
                     raise HTTPException(400, "组合上限不能为负数")
                 cur.execute(
                     """UPDATE bp_user SET portfolio_limit=%s WHERE email=%s
                        RETURNING portfolio_limit""",
                     (portfolio_limit, email),
                 )
-                current_limit = int(cur.fetchone()[0])
+                new_limit = cur.fetchone()[0]
+                current_limit = None if new_limit is None else int(new_limit)
             if status is not None:
                 if status not in ("active", "disabled"):
                     raise HTTPException(400, "用户状态非法")
                 cur.execute("UPDATE bp_user SET status=%s WHERE email=%s", (status, email))
+            if can_manage_assets is not None:
+                cur.execute(
+                    "UPDATE bp_user SET can_manage_assets=%s WHERE email=%s",
+                    (can_manage_assets, email),
+                )
         conn.commit()
-    return {"email": email, "portfolio_limit": current_limit}
+    return {
+        "email": email,
+        "portfolio_limit": current_limit,
+        # 未传时保持库中现值语义: None=无限
+        "can_manage_assets": can_manage_assets,
+    }
 
 
 def delete_user(email: str, actor_email: str) -> None:
@@ -412,6 +461,82 @@ def require_super_admin(authorization: str = Header(default="")) -> UserContext:
     return user
 
 
+def require_asset_editor(authorization: str = Header(default="")) -> UserContext:
+    """资产编辑者依赖: 超级管理员或已授权的资产编辑用户均可。"""
+    user = require_user(authorization)
+    if not (user.is_admin or user.can_manage_assets):
+        raise HTTPException(403, "需要资产编辑权限")
+    return user
+
+
+def _extract_api_token(authorization: str, x_api_key: str) -> str:
+    """从 ``Authorization: Bearer bp_live_...`` 或 ``X-API-Key`` 提取明文。"""
+    authorization = (authorization or "").strip()
+    if authorization:
+        scheme, sep, value = authorization.partition(" ")
+        if not sep or scheme.lower() != "bearer" or not value.strip():
+            raise HTTPException(
+                401,
+                "API token 格式不正确（应为 Authorization: Bearer bp_live_...）",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return value.strip()
+    api_key = (x_api_key or "").strip()
+    if api_key:
+        return api_key
+    raise HTTPException(
+        401,
+        "缺少 API token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def require_api_token(scope: str | None = None) -> Callable[..., dict]:
+    """对外 API 鉴权依赖工厂（与 ``require_user`` 的 JWT 语义完全隔离）。
+
+    用法::
+
+        @app.get("/api/v1/quotes")
+        def quotes(token: dict = Depends(require_api_token("quotes"))): ...
+
+    缺失/非法/过期/撤销的 token 返回 401；token 有效但缺少所需 scope 返回 403。
+    返回 ``{token_id, name, scopes}``，不暴露 hash 或明文。
+    """
+
+    def dependency(
+        request: Request,
+        authorization: str = Header(default=""),
+        x_api_key: str = Header(default=""),
+    ) -> dict:
+        from . import api_tokens, rate_limit
+
+        plain = _extract_api_token(authorization, x_api_key)
+        with db.get_conn() as conn:
+            info = api_tokens.verify_token(conn, plain)
+            if info is None:
+                raise HTTPException(
+                    401,
+                    "API token 无效、已过期或已被撤销",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            # verify_token 已刷新 last_used_at；依赖自己掌握事务边界
+            conn.commit()
+        if scope is not None and scope not in info["scopes"]:
+            raise HTTPException(403, f"API token 缺少 {scope} 权限")
+        # 令牌级限流：超限直接 429，不进入业务逻辑与数据库查询。
+        rate_limit.check(info["token_id"])
+        payload = {
+            "token_id": info["token_id"],
+            "name": info["name"],
+            "scopes": info["scopes"],
+        }
+        # 供请求日志中间件读取（main.py 的 /api/v1 中间件）。
+        request.state.api_token = payload
+        return payload
+
+    return dependency
+
+
 def auth_profile(user: UserContext | str) -> dict:
     if isinstance(user, str):
         user = get_user_by_email(user) or UserContext(None, user, "user", False)
@@ -424,6 +549,8 @@ def auth_profile(user: UserContext | str) -> dict:
         # 是否真实管理员(可见全部组合、管理用户/资产/示例)
         "is_super_admin": user.is_admin,
         "role": user.role,
+        # 资产编辑权(可进 /admin/assets 增/改/测/拉增量, 不可删/停用)
+        "can_manage_assets": bool(user.is_admin or user.can_manage_assets),
         "totp_enabled": has_2fa,
         # 管理员尚未绑定 TOTP 时, 前端强制其先绑定
         "must_setup_2fa": user.is_admin and not has_2fa,

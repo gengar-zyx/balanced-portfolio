@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 
@@ -49,11 +50,31 @@ def start(app: AppConfig) -> None:
             from .db import connect
 
             with connect(app.db) as conn:
-                conn.autocommit = False
                 stats = _cffex.cffex_sync(conn)
             logger.info("CFFEX 增量同步完成: %s", stats)
         except Exception as exc:  # noqa: BLE001
             logger.exception("CFFEX 增量同步异常: %s", exc)
+
+    def valuation_job() -> None:
+        """估值抓取门控：21:00 起每 15 分钟尝试，直到数据完备或达上限。"""
+        try:
+            from . import valuation_job as _vj
+
+            result = _vj.gate(app)
+            logger.info("估值门控结果: %s", result.get("status"))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("估值抓取异常: %s", exc)
+
+    def valuation_backfill_job() -> None:
+        """次日 09:00 兜底：夜间未完备则再补一次。"""
+        try:
+            from . import valuation_job as _vj
+
+            _vj.reset_attempts()
+            result = _vj.gate(app)
+            logger.info("估值兜底结果: %s", result.get("status"))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("估值兜底异常: %s", exc)
 
     def crypto_sync_job() -> None:
         """每日兜底重算 crypto 相关性 (ingest 钩子未覆盖/无新数据时兜底)。
@@ -67,7 +88,6 @@ def start(app: AppConfig) -> None:
             from bp_api.crypto import invalidate_crypto_cache
 
             with connect(app.db) as conn:
-                conn.autocommit = False
                 stats = _cc.compute_and_store_crypto_corr(conn, full=False)
                 conn.commit()
             invalidate_crypto_cache()
@@ -97,8 +117,37 @@ def start(app: AppConfig) -> None:
         except Exception as exc:  # noqa: BLE001
             logger.exception("crypto 小时同步异常: %s", exc)
 
+    def market_valuation_job() -> None:
+        """21:20 全市场估值快照（东财 push2，5 个板块）。"""
+        try:
+            from .db import connect
+            from .market_valuation import compute
+
+            with connect(app.db) as conn:
+                result = compute(conn)
+            logger.info("全市场估值快照完成: %s", result)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("全市场估值快照异常: %s", exc)
+
+    def csindex_value_job() -> None:
+        """21:40 中证官网第二口径（官方估值文件，滚动 20 日）。"""
+        try:
+            from .csindex_value import run as run_csindex
+            from .db import connect
+
+            with connect(app.db) as conn:
+                result = run_csindex(conn)
+            logger.info("中证官网口径同步完成: %s", result)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("中证官网口径同步异常: %s", exc)
+
     # 注意: 勿传 next_run_time=None — APScheduler 会将其视为 paused, 周期永不触发。
     # 启动立即执行由下方 job()/cffex_job() 负责; interval 从 start() 后按间隔调度。
+    scheduler.add_job(valuation_job, "cron", hour="21-23", minute="*/15", id="valuation")
+    scheduler.add_job(valuation_backfill_job, "cron", hour="9", minute="0", id="valuation-backfill")
+    scheduler.add_job(market_valuation_job, "cron", hour="21", minute="20", id="market-valuation")
+    scheduler.add_job(csindex_value_job, "cron", hour="21", minute="40", id="csindex-value")
+
     scheduler.add_job(
         job,
         "interval",
@@ -145,9 +194,12 @@ def start(app: AppConfig) -> None:
         "调度器启动: 每 %d 小时增量更新 + 每 20 分钟巡检排队 + 每 %d 小时 CFFEX 增量 + 每 %d 小时 crypto 增量 + 每日 05:30 北京 crypto 兜底重算",
         app.schedule_hours, app.cffex_sync_hours, app.crypto_sync_hours,
     )
-    # 启动即先跑一轮, 再进入周期调度
-    job()
-    cffex_job()
+    # 关键顺序: 先 start 再跑首轮。
+    # 首轮全量增量会遍历数百个标的(每个 3~5s, 可达数十分钟)，若在 start 前同步执行，
+    # 5 分钟级的加密合约采集、20 分钟巡检等任务全部被阻塞。
+    # 首轮增量在后台线程里跑（BlockingScheduler.start() 会一直阻塞，之后的代码不会执行）
+    for target, name in ((job, "bp-initial-ingest"), (cffex_job, "bp-initial-cffex")):
+        threading.Thread(target=target, name=name, daemon=True).start()
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):

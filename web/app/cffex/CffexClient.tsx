@@ -19,6 +19,12 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { EChart } from "@/components/EChart";
+import { getChartTheme } from "@/lib/chart-theme";
+import { ChartSkeleton, TableSkeleton } from "@/components/ui/loading";
+import { InlineErrorState } from "@/components/ui/error-state";
+import { EmptyState } from "@/components/ui/empty-state";
+import { REVEAL_CLASS, revealStyle } from "@/components/ui/reveal";
+import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -152,6 +158,10 @@ export function CffexClient() {
   const [selectedIndices, setSelectedIndices] = useState<string[]>([...VARIETIES]);
   const [statPeriod, setStatPeriod] = useState("3Y");
   const [spotError, setSpotError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [statError, setStatError] = useState<string | null>(null);
+  const [historyReloadKey, setHistoryReloadKey] = useState(0);
+  const [statReloadKey, setStatReloadKey] = useState(0);
   const [indexSeries, setIndexSeries] = useState<string>("none");
   const historyKeyRef = useRef<string>("");
 
@@ -173,17 +183,23 @@ export function CffexClient() {
 
   // --- Fetch history (full data for dataZoom) ---
   useEffect(() => {
+    let cancelled = false;
+    setHistoryError(null);
     fetchJSON<HistoryResponse>("/api/cffex/history?days=0")
-      .then(setHistoryData)
-      .catch(() => {});
-  }, []);
+      .then((data) => !cancelled && setHistoryData(data))
+      .catch((e) => !cancelled && setHistoryError(e instanceof Error ? e.message : "获取历史数据失败"));
+    return () => { cancelled = true; };
+  }, [historyReloadKey]);
 
   // --- Fetch statistics (on period change) ---
   useEffect(() => {
+    let cancelled = false;
+    setStatError(null);
     fetchJSON<StatResponse>(`/api/cffex/statistics?period=${statPeriod}`)
-      .then(setStatData)
-      .catch(() => {});
-  }, [statPeriod]);
+      .then((data) => !cancelled && setStatData(data))
+      .catch((e) => !cancelled && setStatError(e instanceof Error ? e.message : "获取统计数据失败"));
+    return () => { cancelled = true; };
+  }, [statPeriod, statReloadKey]);
 
   // --- Filtering ---
   const toggleIndex = (id: string) => {
@@ -230,18 +246,14 @@ export function CffexClient() {
   };
 
   // --- ECharts theme colors ---
-  const cardBg = isDark ? "rgba(22,22,22,0.9)" : "#fff";
-  const fg = isDark ? "#EDEDED" : "#171717";
-  const textCol = isDark ? "#A1A1A1" : "#666";
-  const axisLineCol = isDark ? "#333" : "#ddd";
-  const splitLineCol = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)";
+  const theme = getChartTheme(isDark);
+  const cardBg = theme.tooltipBg;
+  const fg = theme.text;
+  const textCol = theme.subtext;
+  const axisLineCol = theme.axisLine;
+  const splitLineCol = theme.splitLine;
 
-  const chartColors: Record<string, string> = {
-    IF: isDark ? "#6C8EEF" : "#3B82F6",
-    IH: isDark ? "#F59E0B" : "#D97706",
-    IC: isDark ? "#EF4444" : "#E5484D",
-    IM: isDark ? "#10B981" : "#059669",
-  };
+  const chartColors: Record<string, string> = theme.cffex;
 
   // --- Chart option ---
   const chartOption = useMemo(() => {
@@ -273,7 +285,7 @@ export function CffexClient() {
         smooth: true,
         yAxisIndex: 1,
         symbol: "none",
-        lineStyle: { width: 1, type: "dashed", color: isDark ? "#888" : "#999" },
+        lineStyle: { width: 1, type: "dashed", color: theme.subtext },
         data: historyData.series[idxVar]?.index_prices ?? [],
       });
     }
@@ -288,7 +300,7 @@ export function CffexClient() {
       tooltip: {
         trigger: "axis",
         backgroundColor: cardBg,
-        borderColor: isDark ? "#333" : "#e5e5e5",
+        borderColor: theme.tooltipBorder,
         textStyle: { color: fg, fontSize: 12 },
         formatter: (params: any) => {
           if (!Array.isArray(params)) return "";
@@ -351,7 +363,7 @@ export function CffexClient() {
       ],
       series,
     };
-  }, [historyData, selectedIndices, indexSeries, isDark, cardBg, fg, textCol, axisLineCol, splitLineCol, chartColors]);
+  }, [historyData, selectedIndices, indexSeries, theme, cardBg, fg, textCol, axisLineCol, splitLineCol, chartColors]);
 
   // --- Trading status: 仅展示已确认收盘的同日对齐 data_date ---
   const dataDate = spotData?.data_date
@@ -372,7 +384,7 @@ export function CffexClient() {
           已收盘
         </Badge>
         {awaitingSync && (
-          <Badge variant="outline" className="text-amber-700/80 dark:text-amber-400/80 text-xs border-amber-500/30">
+          <Badge variant="outline" className="border-warning/40 bg-warning/10 text-xs text-warning">
             待现货对齐
           </Badge>
         )}
@@ -402,17 +414,6 @@ export function CffexClient() {
     return result;
   }, [spotData]);
 
-  // --- Current percentile in historical distribution ---
-  const currentPercentile = useCallback((variety: string, histValues: number[]) => {
-    const cur = currentComposite[variety];
-    if (cur == null || histValues.length === 0) return null;
-    let countBelow = 0;
-    for (const v of histValues) {
-      if (v < cur) countBelow++;
-    }
-    return countBelow / histValues.length;
-  }, [currentComposite]);
-
   // -------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------
@@ -420,7 +421,7 @@ export function CffexClient() {
     <div className="min-h-screen bg-background text-foreground pb-24">
       {/* Page Header */}
       <div className="border-b border-border/40 bg-card/30 backdrop-blur-sm">
-        <div className="container mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-8">
+        <div className="container mx-auto max-w-[1600px] px-4 sm:px-6 py-6 sm:py-8">
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
             <div>
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-2">
@@ -437,20 +438,22 @@ export function CffexClient() {
         </div>
       </div>
 
-      <div className="container mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-8 space-y-8">
-        {/* Spot Error Banner */}
+      <div className="container mx-auto max-w-[1600px] px-4 sm:px-6 py-6 sm:py-8 space-y-8">
+        {/* Spot Error Banner: 保留最近一次成功加载的数据, 提供重试出口 */}
         {spotError && (
-          <div className="bg-destructive/10 border border-destructive/20 rounded-lg px-4 py-3 text-sm text-destructive">
-            行情加载异常: {spotError} (显示缓存数据)
-          </div>
+          <InlineErrorState
+            title="行情加载异常"
+            message={`${spotError}（下方仍显示最近一次成功加载的数据）`}
+            onRetry={() => void fetchSpot()}
+          />
         )}
 
         {/* Section 1: Index Overview */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div className={cn("grid grid-cols-2 md:grid-cols-4 gap-4", REVEAL_CLASS)} style={revealStyle(0)}>
           {filteredIndices.map(idx => (
             <Card
               key={idx.variety}
-              className="bg-card/50 shadow-none border-border/50 transition-all hover:bg-card/80"
+              className="bg-card/50 border-border/50 transition-all hover:bg-card/80"
             >
               <CardContent className="p-4 sm:p-5">
                 <div className="text-xs text-muted-foreground mb-1">
@@ -463,7 +466,7 @@ export function CffexClient() {
                     {idx.current_point != null ? idx.current_point.toFixed(2) : "--"}
                   </div>
                   <div
-                    className={`flex items-center text-sm font-medium pb-0.5 ${
+                    className={`flex items-center text-sm font-medium pb-0.5 max-sm:mr-px ${
                       idx.change_pct != null
                         ? (idx.change_pct >= 0 ? "text-up" : "text-down")
                         : "text-muted-foreground"
@@ -483,7 +486,7 @@ export function CffexClient() {
         </div>
 
         {/* Section 2: Live Contract Table */}
-        <Card className="border-border/50 shadow-sm bg-card/30 backdrop-blur-sm">
+        <Card className={cn("border-border/50 bg-card/30 backdrop-blur-sm", REVEAL_CLASS)} style={revealStyle(60)}>
           <CardHeader className="border-b border-border/40 pb-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -492,21 +495,26 @@ export function CffexClient() {
               </div>
               <div className="flex items-center gap-2 flex-wrap">
                 <Filter className="w-4 h-4 text-muted-foreground" />
-                {VARIETIES.map(v => (
-                  <Button
-                    key={v}
-                    variant={selectedIndices.includes(v) ? "default" : "outline"}
-                    size="sm"
-                    className="h-7 text-xs"
-                    onClick={() => toggleIndex(v)}
-                  >
-                    {v}
-                  </Button>
-                ))}
+                {VARIETIES.map(v => {
+                  const on = selectedIndices.includes(v);
+                  return (
+                    <Button
+                      key={v}
+                      variant={on ? "default" : "outline"}
+                      size="sm"
+                      className="h-7 text-xs"
+                      aria-pressed={on}
+                      aria-label={`${on ? "隐藏" : "显示"} ${v} ${VARIETY_NAMES[v]} 合约`}
+                      onClick={() => toggleIndex(v)}
+                    >
+                      {v}
+                    </Button>
+                  );
+                })}
               </div>
             </div>
           </CardHeader>
-          <CardContent className="p-0 overflow-x-auto">
+          <CardContent className="p-0 overflow-x-auto pt-0 sm:pt-0">
             <Table>
               <TableHeader className="bg-muted/30">
                 <TableRow className="hover:bg-transparent">
@@ -550,13 +558,29 @@ export function CffexClient() {
               </TableHeader>
               <TableBody>
                 {filteredContracts.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={9} className="text-center text-muted-foreground py-12">
-                      {spotError
-                        ? `行情加载异常: ${spotError}`
-                        : spotData?.source?.startsWith("db_close")
-                          ? `显示最新收盘数据 (${spotData.source.replace("db_close_", "")})`
-                          : "数据加载中..."}
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={9} className="p-0">
+                      {spotData === null && !spotError ? (
+                        <TableSkeleton rows={8} columns={9} firstColWidth="w-16" />
+                      ) : selectedIndices.length === 0 ? (
+                        <EmptyState
+                          compact
+                          icon={Filter}
+                          title="未选择品种"
+                          description="点击上方 IF / IH / IC / IM 选择要展示的品种。"
+                        />
+                      ) : (
+                        <EmptyState
+                          compact
+                          icon={Activity}
+                          title={spotError ? "行情暂不可用" : "暂无合约数据"}
+                          description={
+                            spotError
+                              ? "行情接口请求失败，请使用上方提示中的「重试」。"
+                              : "该品种今日行情尚未同步，或收盘数据尚未确认。"
+                          }
+                        />
+                      )}
                     </TableCell>
                   </TableRow>
                 ) : (
@@ -590,18 +614,19 @@ export function CffexClient() {
                       <TableCell className="text-right font-mono tabular-nums text-muted-foreground hidden sm:table-cell">
                         {c.days_to_expiry} 天
                       </TableCell>
+                      {/* 基差/升贴水是方向性数值: 只用 up/down 语义色, 不用 success/destructive(状态色)。 */}
                       <TableCell className="text-right font-mono tabular-nums">
-                        <span className={c.basis != null && c.basis > 0 ? "text-down" : c.basis != null && c.basis < 0 ? "text-up" : ""}>
+                        <span className={c.basis != null && c.basis !== 0 ? (c.basis > 0 ? "text-up" : "text-down") : ""}>
                           {c.basis != null ? c.basis.toFixed(2) : "--"}
                         </span>
                       </TableCell>
                       <TableCell className="text-right font-mono tabular-nums">
-                        <span className={c.premium_rate != null && c.premium_rate > 0 ? "text-up" : c.premium_rate != null && c.premium_rate < 0 ? "text-down" : ""}>
+                        <span className={c.premium_rate != null && c.premium_rate !== 0 ? (c.premium_rate > 0 ? "text-up" : "text-down") : ""}>
                           {c.premium_rate != null ? `${c.premium_rate.toFixed(2)}%` : "--"}
                         </span>
                       </TableCell>
                       <TableCell className="text-right font-mono tabular-nums font-semibold">
-                        <span className={c.ann_premium_rate != null && c.ann_premium_rate > 0 ? "text-up" : c.ann_premium_rate != null && c.ann_premium_rate < 0 ? "text-down" : ""}>
+                        <span className={c.ann_premium_rate != null && c.ann_premium_rate !== 0 ? (c.ann_premium_rate > 0 ? "text-up" : "text-down") : ""}>
                           {c.ann_premium_rate != null ? `${c.ann_premium_rate.toFixed(2)}%` : "--"}
                         </span>
                       </TableCell>
@@ -614,7 +639,7 @@ export function CffexClient() {
         </Card>
 
         {/* Section 3: Historical Chart */}
-        <Card className="border-border/50 shadow-sm bg-card/30 backdrop-blur-sm">
+        <Card className={cn("border-border/50 bg-card/30 backdrop-blur-sm", REVEAL_CLASS)} style={revealStyle(120)}>
           <CardHeader className="border-b border-border/40 pb-4">
             <div className="flex flex-col gap-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -642,26 +667,32 @@ export function CffexClient() {
               </div>
             </div>
           </CardHeader>
-          <CardContent className="pt-4 pb-2">
+          <CardContent className="pt-4 pb-2 sm:pt-0">
             {historyData ? (
               <EChart option={chartOption} style={{ height: 440, width: "100%" }} />
-            ) : (
-              <div className="flex items-center justify-center h-[440px] text-muted-foreground text-sm">
-                历史数据加载中...
+            ) : historyError ? (
+              <div className="flex h-[440px] items-center justify-center px-4">
+                <InlineErrorState
+                  title="历史数据加载失败"
+                  message={historyError}
+                  onRetry={() => setHistoryReloadKey((k) => k + 1)}
+                />
               </div>
+            ) : (
+              <ChartSkeleton height={440} />
             )}
           </CardContent>
         </Card>
 
         {/* Section 4: Statistics Table */}
-        <Card className="border-border/50 shadow-sm bg-card/30 backdrop-blur-sm">
+        <Card className={cn("border-border/50 bg-card/30 backdrop-blur-sm", REVEAL_CLASS)} style={revealStyle(180)}>
           <CardHeader className="border-b border-border/40 pb-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <CardTitle className="text-lg">历史升贴水统计分位</CardTitle>
               <Tabs value={statPeriod} onValueChange={setStatPeriod}>
-                <TabsList className="w-full grid grid-cols-3 sm:grid-cols-5">
+                <TabsList className="w-full grid grid-cols-5 gap-1">
                   {STAT_PERIODS.map(sp => (
-                    <TabsTrigger key={sp.value} value={sp.value} className="text-xs px-2 sm:px-3">
+                    <TabsTrigger key={sp.value} value={sp.value} className="text-[11px] sm:text-xs px-1.5 sm:px-3 whitespace-nowrap">
                       {sp.label}
                     </TabsTrigger>
                   ))}
@@ -669,23 +700,23 @@ export function CffexClient() {
               </Tabs>
             </div>
           </CardHeader>
-          <CardContent className="p-0 overflow-x-auto">
+          <CardContent className="p-0 overflow-x-auto pt-0 sm:pt-0">
             <Table>
               <TableHeader className="bg-muted/30">
                 <TableRow className="hover:bg-transparent">
-                  <TableHead className="w-[80px]">品种</TableHead>
-                  <TableHead className="text-center font-semibold">综合年化升贴水率</TableHead>
-                  <TableHead className="text-right">当前分位值</TableHead>
-                  <TableHead className="text-right hidden md:table-cell">10%分位</TableHead>
-                  <TableHead className="text-right hidden md:table-cell">30%分位</TableHead>
-                  <TableHead className="text-right font-semibold">50%分位</TableHead>
-                  <TableHead className="text-right hidden md:table-cell">70%分位</TableHead>
-                  <TableHead className="text-right hidden md:table-cell">90%分位</TableHead>
-                  <TableHead className="text-right hidden lg:table-cell">均值</TableHead>
-                  <TableHead className="text-right hidden lg:table-cell">+1σ</TableHead>
-                  <TableHead className="text-right hidden lg:table-cell">-1σ</TableHead>
-                  <TableHead className="text-right hidden lg:table-cell">+2σ</TableHead>
-                  <TableHead className="text-right hidden lg:table-cell">-2σ</TableHead>
+                  <TableHead className="w-[80px] p-2 sm:p-4 whitespace-nowrap sticky left-0 bg-card z-10">品种</TableHead>
+                  <TableHead className="text-center font-semibold p-2 sm:p-4 whitespace-nowrap">综合年化升贴水率</TableHead>
+                  <TableHead className="text-right p-2 sm:p-4 whitespace-nowrap">当前分位值</TableHead>
+                  <TableHead className="text-right hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">10%分位</TableHead>
+                  <TableHead className="text-right hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">30%分位</TableHead>
+                  <TableHead className="text-right font-semibold p-2 sm:p-4 whitespace-nowrap">50%分位</TableHead>
+                  <TableHead className="text-right hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">70%分位</TableHead>
+                  <TableHead className="text-right hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">90%分位</TableHead>
+                  <TableHead className="text-right hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">均值</TableHead>
+                  <TableHead className="text-right hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">+1σ</TableHead>
+                  <TableHead className="text-right hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">-1σ</TableHead>
+                  <TableHead className="text-right hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">+2σ</TableHead>
+                  <TableHead className="text-right hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">-2σ</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -693,33 +724,30 @@ export function CffexClient() {
                   .filter(s => selectedIndices.includes(s.variety))
                   .map(s => (
                     <TableRow key={s.variety} className="transition-colors hover:bg-muted/20">
-                      <TableCell className="font-medium">{s.variety}</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums font-semibold">
+                      <TableCell className="font-medium p-2 sm:p-4 whitespace-nowrap sticky left-0 bg-card z-10">{s.variety}</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums font-semibold p-2 sm:p-4 whitespace-nowrap">
                         {currentComposite[s.variety] != null
                           ? `${currentComposite[s.variety]!.toFixed(2)}%`
                           : "--"}
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
+                      <TableCell className="text-right font-mono tabular-nums p-2 sm:p-4 whitespace-nowrap">
                         {(() => {
-                          const pct = currentPercentile(s.variety, []);
-                          // Need actual values array; use stats API data approximation
                           const cur = currentComposite[s.variety];
                           if (cur == null || s.count === 0) return "--";
-                          // Estimate percentile from mean and std
-                          const normalizedPct = (() => {
-                            if (s.std === 0) return 0.5;
-                            const z = (cur - s.mean) / s.std;
-                            return Math.max(0, Math.min(1, 0.5 + z / 6));
-                          })();
+                          // 分位由均值/标准差近似(统计接口不下发逐日序列): z 值映射到 [0,1]。
+                          const normalizedPct =
+                            s.std === 0
+                              ? 0.5
+                              : Math.max(0, Math.min(1, 0.5 + (cur - s.mean) / s.std / 6));
                           const isLowPct = normalizedPct < 0.5;
                           return (
                             <span className="inline-flex items-center gap-1.5">
-                              <span className={isLowPct ? "text-down" : "text-up"}>
+                              <span className={isLowPct ? "text-warning" : "text-muted-foreground"}>
                                 {(normalizedPct * 100).toFixed(0)}%
                               </span>
-                              <span className="w-12 h-2 rounded-full bg-muted/30 overflow-hidden" dir="ltr">
+                              <span className="hidden sm:inline-block align-middle w-12 h-2 rounded-full bg-muted/30 overflow-hidden" dir="ltr">
                                 <span
-                                  className={`block h-full rounded-full ${isLowPct ? "bg-down" : "bg-up"}`}
+                                  className={`block h-full rounded-full ${isLowPct ? "bg-warning" : "bg-muted-foreground"}`}
                                   style={{ width: `${Math.max(2, normalizedPct * 100)}%`, minWidth: 2 }}
                                 />
                               </span>
@@ -727,39 +755,54 @@ export function CffexClient() {
                           );
                         })()}
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell">{s.p10}%</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell">{s.p30}%</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums font-semibold bg-muted/10">
+                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">{s.p10}%</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">{s.p30}%</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums font-semibold bg-muted/10 p-2 sm:p-4 whitespace-nowrap">
                         {s.p50}%
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell">{s.p70}%</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell">{s.p90}%</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums hidden lg:table-cell">{s.mean}%</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums text-up hidden lg:table-cell">
+                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">{s.p70}%</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums hidden md:table-cell p-2 sm:p-4 whitespace-nowrap">{s.p90}%</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">{s.mean}%</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums text-up hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">
                         {(s.mean + s.std).toFixed(2)}%
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums text-down hidden lg:table-cell">
+                      <TableCell className="text-right font-mono tabular-nums text-down hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">
                         {(s.mean - s.std).toFixed(2)}%
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums text-up hidden lg:table-cell">
+                      <TableCell className="text-right font-mono tabular-nums text-up hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">
                         {(s.mean + 2 * s.std).toFixed(2)}%
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums text-down hidden lg:table-cell">
+                      <TableCell className="text-right font-mono tabular-nums text-down hidden lg:table-cell p-2 sm:p-4 whitespace-nowrap">
                         {(s.mean - 2 * s.std).toFixed(2)}%
                       </TableCell>
                     </TableRow>
                   ))}
-                {(statData === null) && (
-                  <TableRow>
-                    <TableCell colSpan={13} className="text-center text-muted-foreground py-12">
-                      统计数据加载中...
+                {statError && (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={13} className="p-0">
+                      <InlineErrorState
+                        title="统计数据加载失败"
+                        message={statError}
+                        onRetry={() => setStatReloadKey((k) => k + 1)}
+                      />
+                    </TableCell>
+                  </TableRow>
+                )}
+                {statData === null && !statError && (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={13} className="p-0">
+                      <TableSkeleton rows={4} columns={8} firstColWidth="w-16" />
                     </TableCell>
                   </TableRow>
                 )}
                 {statData?.statistics?.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={13} className="text-center text-muted-foreground py-12">
-                      暂无历史统计数据 (请先运行数据回填)
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={13} className="py-6">
+                      <EmptyState
+                        compact
+                        title="暂无历史统计数据"
+                        description="历史升贴水统计分位需要先运行数据回填。"
+                      />
                     </TableCell>
                   </TableRow>
                 )}

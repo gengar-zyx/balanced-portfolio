@@ -32,7 +32,7 @@ if [[ "${BP_SKIP_PM2_STOP:-0}" == "1" ]]; then
   echo "==> 跳过 PM2 stop (BP_SKIP_PM2_STOP=1)"
 else
   echo "==> PM2 stop 所有进程 (释放资源供构建)"
-  pm2 stop bp-api bp-web bp-ingest bp-worker bp-beat bp-feishu-bot 2>/dev/null || true
+  pm2 stop bp-api bp-web bp-ingest bp-worker bp-beat bp-etl bp-feishu-bot 2>/dev/null || true
 fi
 
 echo "==> Python 依赖"
@@ -86,6 +86,7 @@ pm2 describe bp-worker &>/dev/null && echo "Worker OK" || echo "警告: bp-worke
 if [[ "${BP_FEISHU_COMMANDS_ENABLED:-false}" =~ ^(1|true|yes|on)$ ]]; then
   pm2 describe bp-feishu-bot &>/dev/null && echo "Feishu bot OK" || echo "警告: bp-feishu-bot 未运行"
 fi
+pm2 describe bp-etl &>/dev/null && echo "ETL OK (BP_ETL_MODE=$(grep -E '^BP_ETL_MODE=' .env | cut -d= -f2 | tr -d ' '))" || echo "警告: bp-etl 未运行 (行情 ETL 未启用)"
 
 if command -v nginx &>/dev/null; then
   if sudo nginx -t 2>/dev/null; then

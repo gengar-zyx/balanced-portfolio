@@ -13,7 +13,7 @@
   --card-foreground: #171717;
   --popover: #ffffff;
   --popover-foreground: #171717;
-  --primary: #3B82F6;
+  --primary: #0284C7;
   --primary-foreground: #ffffff;
   --secondary: #f4f4f5;
   --secondary-foreground: #18181b;
@@ -30,11 +30,13 @@
   --switch-background: #cbced4;
   --font-weight-medium: 500;
   --font-weight-normal: 400;
-  --ring: rgba(59, 130, 246, 0.5);
+  --ring: rgba(14, 165, 233, 0.5);
 
-  --up: #E5484D;
-  --down: #30A46C;
-  --radius: 0.75rem;
+  --up: #16A34A;
+  --down: #DC2626;
+  --success: #16A34A;
+  --warning: #D97706;
+  --radius: 0.625rem;
 }
 
 .dark {
@@ -45,8 +47,8 @@
   --card-foreground: #EDEDED;
   --popover: #161616;
   --popover-foreground: #EDEDED;
-  --primary: #3B82F6;
-  --primary-foreground: #FFFFFF;
+  --primary: #38BDF8;
+  --primary-foreground: #082F49;
   --secondary: #27272a;
   --secondary-foreground: #fafafa;
   --muted: #27272a;
@@ -58,10 +60,12 @@
   --destructive-foreground: #ffffff;
   --border: rgba(255, 255, 255, 0.10);
   --input: rgba(255, 255, 255, 0.10);
-  --ring: rgba(59, 130, 246, 0.5);
+  --ring: rgba(56, 189, 248, 0.5);
 
-  --up: #E5484D;
-  --down: #30A46C;
+  --up: #4ADE80;
+  --down: #F87171;
+  --success: #4ADE80;
+  --warning: #FBBF24;
 }
 
 @theme inline {
@@ -91,6 +95,11 @@
 
   --color-up: var(--up);
   --color-down: var(--down);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
@@ -100,7 +109,15 @@
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border;
+  }
+  /* 2026-11-27 第二轮反馈（A2）：原先 `*` 上的 `outline-ring/50` 把所有元素
+     （含行业热力格子这类非交互块）的 focus outline 染成 sky 蓝，点击/hover 时
+     出现「蓝框」。这里只对真正可聚焦的交互元素统一 focus-visible 环（沿用 --ring
+     token），普通容器不再有蓝色 outline。 */
+  :where(a, button, [role="button"], [tabindex]):focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
   }
   html {
     overflow-x: clip;
@@ -123,12 +140,12 @@
     overflow-x: auto;
   }
   h1:not(.prose *), h2:not(.prose *), h3:not(.prose *), h4:not(.prose *) { font-weight: var(--font-weight-medium); line-height: 1.5; }
-  h1:not(.prose *) { font-size: var(--text-2xl); }
-  h2:not(.prose *) { font-size: var(--text-xl); }
+  h1:not(.prose *) { font-size: var(--text-2xl); letter-spacing: -0.02em; }
+  h2:not(.prose *) { font-size: var(--text-xl); letter-spacing: -0.02em; }
   h3:not(.prose *) { font-size: var(--text-lg); }
   h4:not(.prose *) { font-size: var(--text-base); }
   label { font-size: var(--text-base); font-weight: var(--font-weight-medium); line-height: 1.5; }
-  button { font-size: var(--text-base); font-weight: var(--font-weight-medium); line-height: 1.5; }
+  button { font-weight: var(--font-weight-medium); line-height: 1.5; }
   input { font-size: var(--text-base); font-weight: var(--font-weight-normal); line-height: 1.5; }
 }
 
@@ -204,4 +221,28 @@
 [data-rehype-pretty-code-figure] [data-line][data-highlight="true"] {
   background: var(--muted);
   border-left: 2px solid var(--primary);
+}
+
+@keyframes loadingbar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(400%); }
+}
+
+
+/* 全站轻量过渡：路由切换时内容轻微淡入（尊重减少动效偏好）。 */
+@keyframes dsh-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  main {
+    animation: dsh-page-enter 0.28s ease-out both;
+  }
 }
