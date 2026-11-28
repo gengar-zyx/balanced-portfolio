@@ -38,6 +38,12 @@ module.exports = {
         PORT: "3000",
         BP_API_BASE: process.env.BP_API_BASE || "http://127.0.0.1:8000",
         BP_SITE_URL: process.env.BP_SITE_URL || "http://localhost:3000",
+        // 内部缓存失效令牌：估值/加密采集任务落库后调用 /api/revalidate/*
+        BP_INTERNAL_REVALIDATE_TOKEN: process.env.BP_INTERNAL_REVALIDATE_TOKEN || "",
+        // umami 埋点: 由 deploy.sh 的 `set -a; source .env` 注入, 此处显式透传便于排查
+        BP_UMAMI_WEBSITE_ID: process.env.BP_UMAMI_WEBSITE_ID || "",
+        BP_UMAMI_SRC: process.env.BP_UMAMI_SRC || "",
+        BP_UMAMI_RECORDER_SRC: process.env.BP_UMAMI_RECORDER_SRC || "",
       },
     },
     {
@@ -58,6 +64,20 @@ module.exports = {
       cwd: ROOT,
       script: VENV_CELERY,
       args: `-A bp_api.workers.celery_app.celery_app worker --loglevel=INFO --concurrency=${process.env.BP_CELERY_CONCURRENCY || "2"}`,
+      interpreter: "none",
+      autorestart: true,
+      max_restarts: 10,
+      min_uptime: "30s",
+      env: {
+        NODE_ENV: "production",
+      },
+    },
+    {
+      // 统一行情 ETL：收盘后波次抓取 + 无限追赶（BP_ETL_MODE=off/shadow/on 控制）
+      name: "bp-etl",
+      cwd: ROOT,
+      script: VENV_PY,
+      args: "-m bp_etl service",
       interpreter: "none",
       autorestart: true,
       max_restarts: 10,

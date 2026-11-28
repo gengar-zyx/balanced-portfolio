@@ -1,12 +1,20 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Activity, TrendingUp } from "lucide-react";
 import { useTheme } from "next-themes";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ChartSkeleton, TableSkeleton } from "@/components/ui/loading";
+import { EmptyState } from "@/components/ui/empty-state";
+import { InlineErrorState } from "@/components/ui/error-state";
+import { REVEAL_CLASS, revealStyle } from "@/components/ui/reveal";
 import { EChart } from "@/components/EChart";
+import { getChartTheme, withAlpha } from "@/lib/chart-theme";
+import { fmtCorr, fmtCryptoAsOf, fmtPrice } from "@/lib/crypto-format";
+import { cn } from "@/lib/utils";
 
 import type {
   CryptoCorrelationResponse as CorrelationResponse,
@@ -40,78 +48,40 @@ const LAG_OPTIONS = [
   { value: "12M", label: "12 个月" },
 ] as const;
 
-const CORR_COLORS_LIGHT: Record<string, string> = {
-  comex_gold: "#D97706",
-  au0_gold: "#F59E0B",
-  sp500: "#3B82F6",
-  nasdaq: "#10B981",
-};
-
-const CORR_COLORS_DARK: Record<string, string> = {
-  comex_gold: "#F59E0B",
-  au0_gold: "#FBBF24",
-  sp500: "#6C8EEF",
-  nasdaq: "#34D399",
-};
-
 const CHART1_DEFAULT_ACTIVE = new Set(["COMEX黄金", "纳斯达克100", "BTC 价格 (USD)"]);
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function fmtPrice(v: number | null): string {
-  if (v == null) return "--";
-  if (v >= 1000) return `$${(v / 1000).toFixed(1)}k`;
-  return `$${v.toFixed(2)}`;
-}
-
-function fmtCorr(v: number | null): string {
-  if (v == null) return "--";
-  return v.toFixed(4);
-}
-
-function fmtTz(iso: string, tz: string, suffix: string): string {
-  try {
-    return (
-      new Intl.DateTimeFormat("zh-CN", {
-        timeZone: tz,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      }).format(new Date(iso)) + suffix
-    );
-  } catch {
-    return new Date(iso).toLocaleString("zh-CN", { timeZone: tz }) + suffix;
-  }
-}
 
 // ---------------------------------------------------------------------------
 // CryptoClient
 // ---------------------------------------------------------------------------
 
-export function CryptoClient({ data: initialData }: { data: CorrelationResponse | null }) {
+export function CryptoClient({ data }: { data: CorrelationResponse | null }) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
+  const router = useRouter();
 
   // SSR 注入: page.tsx 经 getCachedCryptoCorrelation() (cacheTag "crypto") 预取后传入;
   // 后端读预计算表 (bp_crypto_corr_daily 等), 请求路径永不计算。无客户端 fetch。
-  const [data] = useState<CorrelationResponse | null>(initialData);
-  const error = !data ? "获取数据失败" : null;
+  // 直接用 props 而非 useState 快照: router.refresh() 重取后可原地更新（错误重试场景）。
+  const error = !data ? "预计算相关性数据暂不可用" : null;
   const [windowMonths, setWindowMonths] = useState("3M");
   const [corrMethod, setCorrMethod] = useState("pearson");
   const [lagHorizon, setLagHorizon] = useState("3M");
 
   // --- Theme colors ---
-  const cardBg = isDark ? "rgba(22,22,22,0.9)" : "#fff";
-  const fg = isDark ? "#EDEDED" : "#171717";
-  const textCol = isDark ? "#A1A1A1" : "#666";
-  const axisLineCol = isDark ? "#333" : "#ddd";
-  const splitLineCol = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)";
-  const corrColors = isDark ? CORR_COLORS_DARK : CORR_COLORS_LIGHT;
+  const theme = getChartTheme(isDark);
+  const cardBg = theme.tooltipBg;
+  const fg = theme.text;
+  const textCol = theme.subtext;
+  const axisLineCol = theme.axisLine;
+  const splitLineCol = theme.splitLine;
+  // 主题只有单一 gold 槽: comex 用 gold, au0(沪金) 用同为琥珀色系的 crypto.btc 槽;
+  // BTC 价格线保持 palette[0] 蓝 (与既有视觉一致, 避免与 au0 撞色)。
+  const corrColors: Record<string, string> = {
+    comex_gold: theme.crypto.gold,
+    au0_gold: theme.crypto.btc,
+    sp500: theme.crypto.sp500,
+    nasdaq: theme.crypto.nasdaq,
+  };
 
   const currentRolling = useMemo(() => {
     if (!data) return null;
@@ -132,6 +102,25 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
     return result;
   }, [currentRolling]);
 
+  // 相关性数据表：同一方法下，各资产对在 4 个窗口的最新相关系数（取最后一个非空值）
+  const corrTable = useMemo(() => {
+    if (!data) return [] as Array<{ key: string; label: string; values: Array<number | null> }>;
+    const rows = new Map<string, { label: string; values: Array<number | null> }>();
+    for (const win of WINDOWS) {
+      const byMethod = data.rolling[win.value]?.[corrMethod] ?? {};
+      for (const [key, pair] of Object.entries(byMethod)) {
+        const entry = rows.get(key) ?? { label: pair.label, values: [null, null, null, null] };
+        const valid = (pair.correlation ?? []).filter((v): v is number => v != null);
+        const index = WINDOWS.findIndex((item) => item.value === win.value);
+        if (index >= 0 && valid.length > 0) entry.values[index] = valid[valid.length - 1];
+        rows.set(key, entry);
+      }
+    }
+    return [...rows.entries()]
+      .map(([key, entry]) => ({ key, ...entry }))
+      .sort((a, b) => a.label.localeCompare(b.label, "zh-CN"));
+  }, [data, corrMethod]);
+
   // --- Chart 1: 滚动相关性 + BTC 价格 (双 Y 轴, NYSE 日历) ---
   const chart1Option = useMemo(() => {
     if (!data || !currentRolling) return {};
@@ -144,12 +133,13 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
     const series: any[] = [];
     const legendData: string[] = [];
     const legendSelected: Record<string, boolean> = {};
-    const btcAreaColor = isDark ? "#6C8EEF" : "#3B82F6";
+    const btcAreaColor = theme.palette[0];
+    const btcFillColor = theme.fills.primaryFaint;
 
     // 相关性线 (左轴)
     for (const [key, pair] of pairs) {
       if (!pair.correlation?.length) continue;
-      const color = corrColors[key] ?? (isDark ? "#888" : "#666");
+      const color = corrColors[key] ?? theme.subtext;
       // dates 已全部对齐到 NYSE 日历, 直接用
       series.push({
         name: pair.label,
@@ -174,7 +164,7 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
           color: {
             type: "linear", x: 0, y: 0, x2: 0, y2: 1,
             colorStops: [
-              { offset: 0, color: isDark ? "rgba(108,142,239,0.15)" : "rgba(59,130,246,0.12)" },
+              { offset: 0, color: btcFillColor },
               { offset: 1, color: "rgba(255,255,255,0)" },
             ],
           },
@@ -189,7 +179,7 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
       backgroundColor: "transparent",
       tooltip: {
         trigger: "axis", backgroundColor: cardBg,
-        borderColor: isDark ? "#333" : "#e5e5e5",
+        borderColor: theme.tooltipBorder,
         textStyle: { color: fg, fontSize: 12 },
         formatter: (params: any) => {
           if (!Array.isArray(params)) return "";
@@ -244,14 +234,14 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
   const chart2Option = useMemo(() => {
     if (!shiftedPrices || !shiftedPrices.dates.length) return {};
 
-    const btcColor = isDark ? "#6C8EEF" : "#3B82F6";
-    const dxyColor = isDark ? "#F59E0B" : "#D97706";
+    const btcColor = theme.palette[0];
+    const dxyColor = theme.crypto.dxy;
 
     return {
       backgroundColor: "transparent",
       tooltip: {
         trigger: "axis", backgroundColor: cardBg,
-        borderColor: isDark ? "#333" : "#e5e5e5",
+        borderColor: theme.tooltipBorder,
         textStyle: { color: fg, fontSize: 12 },
         formatter: (params: any) => {
           if (!Array.isArray(params)) return "";
@@ -305,8 +295,8 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
             color: {
               type: "linear", x: 0, y: 0, x2: 0, y2: 1,
               colorStops: [
-                { offset: 0, color: isDark ? "rgba(108,142,239,0.15)" : "rgba(59,130,246,0.12)" },
-                { offset: 1, color: "rgba(255,255,255,0)" },
+                { offset: 0, color: theme.fills.primaryFaint },
+                { offset: 1, color: withAlpha(btcColor, 0) },
               ],
             },
           },
@@ -326,63 +316,60 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
   const snap = data?.snapshot;
   const meta = data?.meta;
   // 标准化统一时间 (最近共同 NYSE 交易日 16:00 ET), 双 TZ 带时分;
-  // 优先用后端预算好的 as_of_et / as_of_cn (确定性), 缺失则用 Intl 从 as_of (tz-aware ISO) 格式化。
-  const asOfEt = meta?.as_of_et ?? (meta?.as_of ? fmtTz(meta.as_of, "America/New_York", " ET") : null);
-  const asOfCn = meta?.as_of_cn ?? (meta?.as_of ? fmtTz(meta.as_of, "Asia/Shanghai", " 北京时间") : null);
+  // 优先用后端预算好的 as_of_et / as_of_cn (确定性), 缺失则用 Intl 从 as_of 兜底（lib/crypto-format 与首页共用）。
+  const { et: asOfEt, cn: asOfCn } = fmtCryptoAsOf(meta);
   const methodLabel = METHODS.find((m) => m.value === corrMethod)?.label ?? corrMethod;
   const windowLabel = WINDOWS.find((w) => w.value === windowMonths)?.label ?? windowMonths;
 
   return (
-    <div className="min-h-screen bg-background text-foreground pb-24">
-      {/* Page Header */}
-      <div className="border-b border-border/40 bg-card/30 backdrop-blur-sm">
-        <div className="container mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-8">
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-2">加密货币看板</h1>
-              <p className="text-muted-foreground text-sm">
-                比特币相关性分析 — 对数日收益率滚动相关系数与美元指数远期相关性
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              {asOfEt && asOfCn && <Badge variant="outline" className="text-muted-foreground text-xs">数据截至: {asOfEt} / {asOfCn}</Badge>}
-              {meta?.is_synced === false && meta?.effective_td && (
-                <Badge variant="outline" className="text-amber-700/80 dark:text-amber-400/80 text-xs border-amber-500/30">
-                  数据待齐 · 展示至 {meta.effective_td}
-                </Badge>
-              )}
-            </div>
+    <div className="space-y-6">
+      {/* 工具条：数据截至 + 窗口/方法切换。
+          H1 与页面说明统一由 app/crypto/page.tsx 提供，本组件不再渲染第二枚 H1。 */}
+      <div className="flex flex-col gap-3 rounded-xl border border-border/60 bg-card/40 px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* 两个时间戳拼起来比 375px 的行宽还长, 故本枚刻意允许折行:
+              Badge 基类是 whitespace-nowrap(避免 CJK 标签在窄列里被逐字拆断)。 */}
+          {asOfEt && asOfCn && (
+            <Badge variant="outline" className="whitespace-normal text-xs font-normal text-muted-foreground">
+              数据截至: {asOfEt} / {asOfCn}
+            </Badge>
+          )}
+          {meta?.is_synced === false && meta?.effective_td && (
+            <Badge variant="outline" className="border-warning/40 bg-warning/10 text-xs font-normal text-warning">
+              数据待齐 · 展示至 {meta.effective_td}
+            </Badge>
+          )}
+        </div>
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground whitespace-nowrap">滚动窗口:</span>
+            <Tabs value={windowMonths} onValueChange={setWindowMonths}>
+              <TabsList className="h-8">
+                {WINDOWS.map((w) => (<TabsTrigger key={w.value} value={w.value} className="text-xs px-3 h-7">{w.label}</TabsTrigger>))}
+              </TabsList>
+            </Tabs>
           </div>
-          <div className="flex flex-col sm:flex-row gap-4 mt-4">
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground whitespace-nowrap">滚动窗口:</span>
-              <Tabs value={windowMonths} onValueChange={setWindowMonths}>
-                <TabsList className="h-8">
-                  {WINDOWS.map((w) => (<TabsTrigger key={w.value} value={w.value} className="text-xs px-3 h-7">{w.label}</TabsTrigger>))}
-                </TabsList>
-              </Tabs>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground whitespace-nowrap">相关方法:</span>
-              <Tabs value={corrMethod} onValueChange={setCorrMethod}>
-                <TabsList className="h-8">
-                  {METHODS.map((m) => (<TabsTrigger key={m.value} value={m.value} className="text-xs px-3 h-7">{m.label}</TabsTrigger>))}
-                </TabsList>
-              </Tabs>
-            </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground whitespace-nowrap">相关方法:</span>
+            <Tabs value={corrMethod} onValueChange={setCorrMethod}>
+              <TabsList className="h-8">
+                {METHODS.map((m) => (<TabsTrigger key={m.value} value={m.value} className="text-xs px-3 h-7">{m.label}</TabsTrigger>))}
+              </TabsList>
+            </Tabs>
           </div>
         </div>
       </div>
 
-      <div className="container mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-8 space-y-8">
-        {error && (
-          <div className="bg-destructive/10 border border-destructive/20 rounded-lg px-4 py-3 text-sm text-destructive">
-            数据加载异常: {error}
-          </div>
-        )}
+      {error && (
+        <InlineErrorState
+          title="数据加载失败"
+          message={`${error}。可以重试，若持续失败说明预计算表正在重算。`}
+          onRetry={() => router.refresh()}
+        />
+      )}
 
-        {/* Snapshot Cards */}
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      {/* Snapshot Cards */}
+        <div className={cn("grid grid-cols-2 md:grid-cols-5 gap-4", REVEAL_CLASS)} style={revealStyle(0)}>
           {[
             { label: "BTC/USD", value: fmtPrice(snap?.btc ?? null) },
             { label: "DXY 美元指数", value: snap?.dxy?.toFixed(2) ?? "--" },
@@ -390,7 +377,7 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
             { label: "沪金 AU0", value: fmtPrice(snap?.au0_gold ?? null) },
             { label: `${windowLabel} × ${methodLabel}`, value: "" },
           ].map((item) => (
-            <Card key={item.label} className="bg-card/50 shadow-none border-border/50">
+            <Card key={item.label} className="bg-card/50 border-border/50">
               <CardContent className="p-4">
                 <div className="text-xs text-muted-foreground mb-1">{item.label}</div>
                 <div className="text-xl font-bold tabular-nums">
@@ -402,9 +389,9 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
         </div>
 
         {/* Correlation Summary Cards */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div className={cn("grid grid-cols-2 md:grid-cols-4 gap-4", REVEAL_CLASS)} style={revealStyle(50)}>
           {currentRolling && Object.entries(currentRolling).map(([key, pair]) => (
-            <Card key={key} className="bg-card/50 shadow-none border-border/50 transition-all hover:bg-card/80">
+            <Card key={key} className="bg-card/50 border-border/50 transition-all hover:bg-card/80">
               <CardContent className="p-4">
                 <div className="text-xs text-muted-foreground mb-1">BTC vs {pair.label}</div>
                 <div className="text-2xl font-bold tabular-nums" style={{ color: corrColors[key] ?? fg }}>
@@ -417,7 +404,7 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
         </div>
 
         {/* Chart 1: 滚动相关性 */}
-        <Card className="border-border/50 shadow-sm bg-card/30 backdrop-blur-sm">
+        <Card className="border-border/50 bg-card/30 backdrop-blur-sm">
           <CardHeader className="border-b border-border/40 pb-4">
             <div className="flex items-center gap-2">
               <TrendingUp className="w-5 h-5 text-muted-foreground" />
@@ -428,19 +415,83 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
               右轴为 BTC 价格 (USD)。数据截止: {meta?.btc_data_end ?? "--"}
             </p>
           </CardHeader>
-          <CardContent className="pt-4 pb-2">
+          <CardContent className="pt-4 pb-2 sm:pt-0">
             {data ? (
               <EChart option={chart1Option} style={{ height: 440, width: "100%" }} />
-            ) : (
-              <div className="flex items-center justify-center h-[440px] text-muted-foreground text-sm">
-                {error ? "数据加载失败" : "数据加载中..."}
+            ) : error ? (
+              <div className="flex h-[440px] items-center justify-center px-4">
+                <InlineErrorState
+                  title="相关性图表不可用"
+                  message={error}
+                  onRetry={() => router.refresh()}
+                />
               </div>
+            ) : (
+              <ChartSkeleton height={440} />
+            )}
+          </CardContent>
+        </Card>
+
+        {/* 相关性数据表 */}
+        <Card className="border-border/50 bg-card/30 backdrop-blur-sm">
+          <CardHeader className="border-b border-border/40 pb-4">
+            <CardTitle className="text-base">相关性数据表</CardTitle>
+            <p className="text-xs text-muted-foreground mt-1">
+              {methodLabel} · 各资产对在不同窗口的最新滚动相关系数（取序列最后一个有效值）
+            </p>
+          </CardHeader>
+          <CardContent className="pt-4">
+            {corrTable.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[520px] border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-border text-[11px] text-muted-foreground">
+                      <th className="py-2 text-left font-medium">资产对</th>
+                      {WINDOWS.map((w) => (
+                        <th key={w.value} className="py-2 text-right font-medium">
+                          {w.label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {corrTable.map((row) => (
+                      <tr key={row.key} className="border-b border-border/50 last:border-0">
+                        <td className="py-2 text-xs">{row.label}</td>
+                        {row.values.map((value, index) => (
+                          <td
+                            key={WINDOWS[index].value}
+                            className={cn(
+                              "py-2 text-right font-mono text-xs tabular-nums",
+                              value == null
+                                ? "text-muted-foreground"
+                                : value >= 0
+                                  ? "text-up"
+                                  : "text-down",
+                            )}
+                          >
+                            {value == null ? "—" : value.toFixed(3)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : data ? (
+              <EmptyState
+                compact
+                title="暂无相关性数据"
+                description={`${windowLabel} · ${methodLabel} 窗口内没有可用的滚动相关系数。`}
+              />
+            ) : (
+              <TableSkeleton rows={4} columns={5} firstColWidth="w-24" />
             )}
           </CardContent>
         </Card>
 
         {/* Chart 2: BTC vs DXY 滞后平移价格 */}
-        <Card className="border-border/50 shadow-sm bg-card/30 backdrop-blur-sm">
+        <Card className="border-border/50 bg-card/30 backdrop-blur-sm">
           <CardHeader className="border-b border-border/40 pb-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -464,17 +515,22 @@ export function CryptoClient({ data: initialData }: { data: CorrelationResponse 
               通过平移 DXY 可直观观察两者的领先-滞后关系。
             </p>
           </CardHeader>
-          <CardContent className="pt-4 pb-2">
+          <CardContent className="pt-4 pb-2 sm:pt-0">
             {data ? (
               <EChart option={chart2Option} style={{ height: 440, width: "100%" }} />
-            ) : (
-              <div className="flex items-center justify-center h-[440px] text-muted-foreground text-sm">
-                {error ? "数据加载失败" : "数据加载中..."}
+            ) : error ? (
+              <div className="flex h-[440px] items-center justify-center px-4">
+                <InlineErrorState
+                  title="远期走势图不可用"
+                  message={error}
+                  onRetry={() => router.refresh()}
+                />
               </div>
+            ) : (
+              <ChartSkeleton height={440} />
             )}
           </CardContent>
         </Card>
-      </div>
     </div>
   );
 }

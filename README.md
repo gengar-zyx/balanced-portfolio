@@ -97,13 +97,16 @@ bp_ingest ──► PostgreSQL 18 + TimescaleDB
 
 组合回测只读取 `bp_quote_clean`表，不直接读取原始行情。清洗流程以 A 股交易日历为基准：
 
-1. 把各资产价格重建到统一交易日索引。
-2. 对有前后有效价格锚点的内部缺口根据上一个值进行填充。
-3. 保留资产上市前的前导空白，由回测的有效起始日处理。
-4. 若资产在回测区间尾部停止更新且无法插值填充，构建面板时直接报错。
-5. 基于清洗后的价格重新计算收益率，保证协方差、净值、回撤和归因使用同一口径。
+1. **外币资产先折算**：以新浪 `fx_sina` 的当日人民币汇率为唯一口径，把非人民币资产的 OHLC 折算成人民币计价（`fx_rate` 列记录当日汇率，便于审计）。加密/美元指数/COMEX 黄金不折算——它们的原生计价就是 `/crypto` 看板的展示口径。
+2. 把各资产价格重建到统一交易日索引。
+3. 对有前后有效价格锚点的内部缺口根据上一个值进行填充。
+4. 保留资产上市前的前导空白，由回测的有效起始日处理。
+5. 若资产在回测区间尾部停止更新且无法插值填充，构建面板时直接报错。
+6. 基于清洗后的价格重新计算收益率，保证协方差、净值、回撤和归因使用同一口径。
 
 这套处理便于跨市场资产对齐，但插值价格不等于可成交价格。涉及实盘执行时，应采用与目标市场一致的交易日历、汇率、复权和停牌处理规则。
+
+> 本地改完清洗口径后请先发布生产再跑本地 `bp_ingest clean`：生产上运行的旧版本会在下一个增量周期把清洗表覆写回它自己的口径。
 
 ## 风险平价与回测
 
@@ -271,6 +274,9 @@ python -m bp_ingest run
 # 行情调度只提取沪深300和恒生指数，不自动清洗数据
 python -m bp_ingest run --symbols 000300 HSI --no-clean
 
+# 部分数据走yahoo finance需要代理，国内云服务器无法访问，需要在开发环境连代理补数据
+python -m bp_ingest run --symbols BTC-USD
+
 # 清洗行情数据，将交易日标准化成A股交易日，再计算涨跌幅
 python -m bp_ingest clean
 
@@ -378,6 +384,13 @@ CELERY_BROKER_URL=redis://127.0.0.1:6379/0
 CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/0
 BP_TASK_MODE=celery
 
+# 站点埋点(可选; 三项都只在 NODE_ENV=production 且 website-id 非空时生效)
+BP_UMAMI_WEBSITE_ID=<umami-website-id>
+BP_UMAMI_SRC=https://<umami-host>/script.js
+# 会话回放/热力图: 独立的第二个 bundle, 不填则从 BP_UMAMI_SRC 推导为同级 recorder.js
+# 需 umami >= v3.1.0 且后台该站点开启 Replays; 不需要录屏时留空可省掉 ~190KB 脚本
+BP_UMAMI_RECORDER_SRC=https://<umami-host>/recorder.js
+
 # 可选：每日自动更新在最新交易日触发调仓时，通知统一飞书群
 BP_FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
 BP_FEISHU_APP_SECRET=<app-secret>
@@ -397,10 +410,10 @@ BP_FEISHU_COMMAND_MAX_ATTEMPTS=5
 
 已有数据库不要重跑合并基线；升级时执行编号迁移 `ddl/33_feishu_notifications_and_commands.sql`，完成后再重启 `bp-worker`、`bp-beat` 与 `bp-feishu-bot`。
 
-Docker Compose 部署使用 `feishu` profile 启动长连接服务：
+Docker Compose 部署可按下列命令重建长连接服务：
 
 ```bash
-docker compose --profile feishu up -d --build feishu-bot worker beat
+docker compose up -d --build feishu-bot worker beat
 ```
 
 生产环境必须显式设置随机的 `BP_JWT_SECRET`，不要依赖数据库密码派生。`BP_ADMIN_INITIAL_PASSWORD` 只在首次创建管理员时使用，创建成功并修改密码后可从运行环境移除。

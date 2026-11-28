@@ -52,6 +52,9 @@ export const BENCHMARK_OPTIONS = [
   { key: "000510", name: "中证A500", kind: "price_return" as const },
   { key: "000905", name: "中证500", kind: "price_return" as const },
   { key: "HSI", name: "恒生指数", kind: "price_return" as const },
+  { key: "sp500_etf", name: "标普500ETF", kind: "total_return" as const },
+  { key: "ndx100_etf", name: "纳斯达克100ETF", kind: "total_return" as const },
+  { key: "n225_etf", name: "日经225ETF", kind: "total_return" as const },
 ];
 
 /** 各基准的构成与收益口径说明(与后端 BENCHMARKS 注册表一致) */
@@ -78,6 +81,18 @@ export const BENCHMARK_COMPOSITION: Record<string, { legs: { weight: number; nam
   HSI: {
     legs: [{ weight: 1, name: "恒生指数" }],
     note: "价格指数,不含派息。",
+  },
+  sp500_etf: {
+    legs: [{ weight: 1, name: "博时标普500ETF (513500)" }],
+    note: "人民币计价 QDII(后复权含分红拆分), 可与组合收益直接比较; 含汇率波动与场内折溢价噪声。",
+  },
+  ndx100_etf: {
+    legs: [{ weight: 1, name: "国泰纳斯达克100ETF (513100)" }],
+    note: "人民币计价 QDII(后复权含分红拆分), 可与组合收益直接比较; 含汇率波动与场内折溢价噪声。",
+  },
+  n225_etf: {
+    legs: [{ weight: 1, name: "华夏日经225ETF (513520)" }],
+    note: "2019-06-25 上市, 早于该日的回测不显示此基准; 人民币计价, 含汇率波动与折溢价噪声。",
   },
 };
 
@@ -255,9 +270,8 @@ export const ASSET_CATEGORY_LABELS: Record<string, string> = Object.fromEntries(
 /** 复权类型(与后端 bp_index_config.extra_params.adjust 一致; 仅 ETF 有) */
 export const ASSET_ADJUST_OPTIONS = [
   { value: "bfq", label: "不复权" },
-  { value: "qfq", label: "前复权" },
   { value: "hfq", label: "后复权" },
-] as const;
+] as const;  // qfq（前复权）已停用
 
 export const ADJUST_LABEL: Record<string, string> = Object.fromEntries(
   ASSET_ADJUST_OPTIONS.map((o) => [o.value, o.label]),
@@ -270,7 +284,17 @@ export interface Asset {
   name?: string;
   asset_class?: string;
   vendor?: string;   // 数据供应商中文短名(东财/新浪/腾讯/中金所/中债)
-  adjust?: string;   // 复权: bfq/qfq/hfq(仅 ETF; 缺省视为不复权)
+  adjust?: string;   // 复权: bfq/hfq(仅 ETF; 缺省视为不复权; qfq 已停用)
+  logical_source?: string;  // 逻辑源分组(etf/cn_index/hk_index/global_index/...), 用于隐藏物理 vendor
+  last_clean_date?: string | null;  // 该资产最新清洗日
+  /** 该资产**最早**清洗日(DDL 50); 仅 with_count 校正路径与回填迁移写入, 老库可能为 null */
+  first_clean_date?: string | null;
+  is_stale?: boolean;  // 是否落后于平台最新清洗日(断更/未到最新)
+  /** 相对平台最新清洗日落后的**交易日数**(按 CN 交易日历数); 字段缺失(旧后端)视为 null */
+  lag_trading_days?: number | null;
+  /** 滞后 >= 2 个交易日(比 is_stale 严格: 差 1 日不算); 字段缺失视为不滞后 */
+  is_lagging?: boolean;
+  currency?: string;   // 计价币种(CNY/USD/HKD/JPY/...); 非 CNY 在清洗阶段按每日汇率折算为 CNY, builder 沉底+添加前确认
 }
 
 export interface NavPoint {
@@ -279,6 +303,32 @@ export interface NavPoint {
   benchmark_nav?: number | null;
   ret?: number | null;
   bench_ret?: number | null;
+}
+
+/**
+ * 成分行情覆盖判定(DDL 50)。语义见 web/lib/asset-range.ts —— 判定一律由后端
+ * `quant.coverage.compute_coverage` 给出, 前端不做近似。
+ */
+export interface AssetCoverage {
+  key: string;              // symbol@source
+  symbol: string;
+  source: string;
+  name: string;             // 组合内展示名(display_name 优先)
+  first_date?: string | null;        // 首个清洗日(无清洗行时为 null)
+  last_date?: string | null;         // 末个清洗日
+  /** 首个「真正拿到权重」的交易日(引擎准入: 窗口内攒够 min_window 个真实收盘日) */
+  first_covered_date?: string | null;
+  /** 回测起点时该成分是否已参与; 为 false 即「回测开始日期未覆盖该标的」 */
+  covered_at_start: boolean;
+}
+
+export interface CoveragePreviewItem {
+  symbol: string;
+  source: string;
+  first_date?: string | null;
+  last_date?: string | null;
+  first_covered_date?: string | null;
+  covered_at_start: boolean;
 }
 
 export interface Rebalance {
@@ -301,6 +351,15 @@ export interface Holding {
   weight: number;
 }
 
+export interface ActualHolding extends Holding {
+  /** 最近一次再平衡的目标权重 */
+  target_weight: number;
+  /** as_of 当日涨跌幅(清洗口径, 小数) */
+  day_return: number | null;
+  /** 自上次调仓以来的累计涨跌幅(小数) */
+  period_return: number;
+}
+
 export interface Metrics {
   annualized_return: number;
   annualized_vol: number;
@@ -315,6 +374,14 @@ export interface Metrics {
   end_date: string;
   period_returns: Record<string, number | null>;
   period_vols: Record<string, number | null>;
+  /**
+   * 按自然年切分的收益率/波动率(键: 'ytd' + 各年字符串, 年份倒序 + 'annualized')。
+   * **不完整年份也折算年化**, 故与 period_returns 的累计口径不同 —— 年度表是同尺度横向可比
+   * (见 bp_api/quant/metrics.annual_returns 的说明)。'annualized' 与 annualized_return /
+   * annualized_vol 同值。旧后端/未重算的组合可能缺这两个字段。
+   */
+  annual_returns?: Record<string, number | null>;
+  annual_vols?: Record<string, number | null>;
   daily_expected_return?: number | null;
   annualized_expected_return?: number | null;
   daily_volatility?: number | null;
@@ -344,8 +411,12 @@ export interface PortfolioInfo {
   slippage_rate?: number;
   stamp_duty_rate?: number;
   result_version?: number;
+  /** 仅单组合详情（/api/portfolios/{id}）与回测结果体返回；列表 /api/portfolios 不返回。 */
   result_updated_at?: string | null;
+  /** 同上：列表接口不返回，前端展示「最近更新」必须可选降级。 */
   data_as_of_date?: string | null;
+  /** 回测参数与最近一次结果快照不一致(后端 params_stale), 提示需重算 */
+  params_stale?: boolean;
   status: string;
   error?: string | null;
   assets?: Array<{ symbol: string; source: string; quadrant: Quadrant; display_name?: string }>;
@@ -405,9 +476,16 @@ export interface BacktestResult {
     holdings: Holding[];
     quadrant_weights?: Record<string, number> | null;
   } | null;
+  /** as_of 当日实际持仓(目标权重自然漂移 + 当日/区间涨跌幅) */
+  actual_holdings?: {
+    as_of_date: string;
+    holdings: ActualHolding[];
+  } | null;
   quadrant_weights?: Record<string, number> | null;
   corr: { labels: string[]; matrix: number[][]; cov?: number[][] };
   attribution?: Attribution | null;
+  /** 成分行情覆盖判定(DDL 50); 缺省 = 该组合尚未用新版本重算过 */
+  coverage?: AssetCoverage[];
   method?: string;
   available_methods?: string[];
   method_summaries?: MethodSummary[];
@@ -467,6 +545,8 @@ export interface AuthProfile {
   /** 真实管理员(可见全部组合、管理用户/资产/示例) */
   is_super_admin: boolean;
   role?: "user" | "admin";
+  /** 资产编辑权(可进 /admin/assets 增/改/测/拉增量, 不可删/停用) */
+  can_manage_assets?: boolean;
   /** 是否已绑定 TOTP 两步验证 */
   totp_enabled: boolean;
   /** 管理员尚未绑定 TOTP 时为 true，前端需强制其绑定 */
@@ -481,6 +561,7 @@ export interface AdminUser {
   status?: string;
   portfolio_count?: number;
   portfolio_limit?: number | null;
+  can_manage_assets?: boolean;
 }
 
 export interface DataSource {
@@ -491,6 +572,9 @@ export interface DataSource {
   supports_date_range: boolean;
   is_enabled: boolean;
   vendor?: string | null;
+  logical_source?: string | null;
+  is_backup?: boolean;
+  is_addable?: boolean;  // 40: false=不可在 /admin/assets 添加(如 futures_cffex); undefined 视为可添加
 }
 
 export interface AdminAsset {
@@ -504,13 +588,21 @@ export interface AdminAsset {
   asset_class?: string | null;
   vendor?: string | null;
   adjust?: string | null;
+  logical_source?: string | null;
   last_raw_date?: string | null;
   last_clean_date?: string | null;
+  /** 该资产**最早**清洗日(DDL 50); 仅 with_count 校正路径与回填迁移写入, 老库可能为 null */
+  first_clean_date?: string | null;
   raw_rows: number;
   clean_rows: number;
   last_success_at?: string | null;
   last_error?: string | null;
   last_probe_ms?: number | null;
+  is_stale?: boolean;  // 落后于平台最新清洗日(断更/未到最新), 已排除删除/停用
+  /** 相对平台最新清洗日落后的**交易日数**(按 CN 交易日历数); 字段缺失(旧后端)视为 null */
+  lag_trading_days?: number | null;
+  /** 滞后 >= 2 个交易日(比 is_stale 严格: 差 1 日不算); 字段缺失视为不滞后 */
+  is_lagging?: boolean;
 }
 
 const TOKEN_KEY = "bp_token";
@@ -542,8 +634,10 @@ export function shouldRefreshToken(token: string | null): boolean {
 }
 
 async function sessionFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  // sessionFetch timeout: 8s —— 避免鉴权接口异常时 AuthProvider 卡在 ready=false
   const res = await fetch(path, {
     ...init,
+    signal: AbortSignal.timeout(8_000),
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers || {}),
@@ -602,14 +696,20 @@ async function req<T>(path: string, init?: RequestInit, retried = false): Promis
     if (newToken) return req<T>(path, init, true);
   }
   if (!res.ok) {
-    let detail = res.statusText;
+    let detail: unknown = res.statusText;
     try {
       const body = await res.json();
       detail = body.detail || detail;
     } catch {
       /* noop */
     }
-    throw new Error(detail);
+    // FastAPI 的 detail 可以是对象(如 probe 的 {message, probe_kind, can_save_anyway});
+    // 对象无法直接当 message 用, 故把原始 detail 挂到 error 上供调用方还原结构。
+    const err = new Error(
+      typeof detail === "string" ? detail : String((detail as { message?: string })?.message ?? detail),
+    ) as Error & { detail?: unknown };
+    err.detail = detail;
+    throw err;
   }
   return res.json() as Promise<T>;
 }
@@ -638,6 +738,19 @@ export const api = {
     req<{ token_id: string; token: string; expires_at: string }>("/api/auth/agent-tokens", { method: "POST", body: JSON.stringify(payload) }),
   revokeAgentToken: (id: string) => req<{ ok: boolean }>(`/api/auth/agent-tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getAssets: () => req<{ assets: Asset[] }>("/api/assets", { cache: "no-store" }),
+  /**
+   * 「保存并重算」前的行情覆盖预览(DDL 50)。判定与 /dashboard 同源(后端 compute_coverage),
+   * 故前端拿到的「未覆盖」与回测引擎真实采用的准入条件一致。
+   */
+  previewCoverage: (body: {
+    assets: Array<{ symbol: string; source: string }>;
+    start_date: string;
+    lookback_days: number;
+  }) =>
+    req<{ assets: CoveragePreviewItem[]; start_date: string; lookback_days: number }>(
+      "/api/coverage/preview",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   listPortfolios: () => req<{ portfolios: PortfolioInfo[] }>("/api/portfolios"),
   getDemo: (portfolioId?: number, method?: string, benchmark?: string) =>
     req<BacktestResult>(
@@ -657,8 +770,9 @@ export const api = {
     req<CreatePortfolioResponse>("/api/portfolios", { method: "POST", body: JSON.stringify(input) }),
   updatePortfolio: (id: number, input: CreatePortfolioInput) =>
     req<CreatePortfolioResponse>(`/api/portfolios/${id}`, { method: "PUT", body: JSON.stringify(input) }),
-  updatePortfolioMeta: (id: number, input: { name: string; description: string }) =>
-    req<{ portfolio_id: number }>(`/api/portfolios/${id}/meta`, {
+  /** 免重算保存: PATCH /meta 接受完整 UpdatePortfolioIn payload(后端全字段校验), 返回 params_stale 提示 */
+  updatePortfolioMeta: (id: number, input: CreatePortfolioInput) =>
+    req<{ portfolio_id: number; params_stale: boolean }>(`/api/portfolios/${id}/meta`, {
       method: "PATCH", body: JSON.stringify(input),
     }),
   /** 轮询直到回测 done; error 时抛错 */
@@ -718,6 +832,9 @@ export const api = {
     }),
   recomputePortfolio: (id: number) =>
     req<CreatePortfolioResponse>(`/api/portfolios/${id}/recompute`, { method: "POST" }),
+  /** 超管: 强制重算全部组合(含 demo), 返回入队数量 */
+  recomputeAllPortfolios: () =>
+    req<{ enqueued: number }>("/api/admin/portfolios/recompute-all", { method: "POST" }),
   copyPortfolio: (id: number, name?: string) =>
     req<CreatePortfolioResponse>(`/api/portfolios/${id}/copy`, {
       method: "POST", body: JSON.stringify({ name: name ?? null }),
@@ -749,6 +866,11 @@ export const api = {
     req<{ symbol: string; source: string; date: string; close: number }>(
       `/api/otc/spot${q({ symbol, source, date: onDate })}`,
     ),
+  quotesLatest: (keys: string[], onDate?: string) =>
+    req<{
+      date: string | null;
+      quotes: Array<{ symbol: string; source: string; date: string; close: number } | null>;
+    }>(`/api/quotes/latest${q({ keys: keys.join(","), date: onDate })}`),
   otcPrice: (input: OtcPriceInput, dealId?: number) =>
     req<{ task_id: string }>(`/api/otc/price${dealId != null ? q({ deal_id: String(dealId) }) : ""}`, {
       method: "POST", body: JSON.stringify(input),
@@ -792,14 +914,15 @@ export const api = {
 
   me: () => req<AuthProfile>("/api/auth/me"),
   listUsers: () => req<{ users: AdminUser[] }>("/api/admin/users"),
-  createUser: (email: string, password: string) =>
+  createUser: (email: string, password: string,
+              opts?: { portfolio_limit?: number | null; can_manage_assets?: boolean }) =>
     req<{ ok: boolean }>("/api/admin/users", {
-      method: "POST", body: JSON.stringify({ email, password }),
+      method: "POST", body: JSON.stringify({ email, password, ...(opts ?? {}) }),
     }),
   deleteUser: (email: string) =>
     req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(email)}`, { method: "DELETE" }),
-  updateUser: (email: string, input: { portfolio_limit?: number | null; status?: string }) =>
-    req<{ ok: boolean; email: string; portfolio_limit: number }>(
+  updateUser: (email: string, input: { portfolio_limit?: number | null; status?: string; can_manage_assets?: boolean }) =>
+    req<{ ok: boolean; email: string; portfolio_limit: number | null }>(
       `/api/admin/users/${encodeURIComponent(email)}`,
       {
         method: "PATCH",
@@ -841,6 +964,11 @@ export const api = {
     }),
   listDataSources: () => req<{ data_sources: DataSource[] }>("/api/admin/data-sources"),
   listAdminAssets: () => req<{ assets: AdminAsset[] }>("/api/admin/assets"),
+  /** 按资产反查引用它的组合(删除/停用确认框用) */
+  listAssetPortfolioRefs: () =>
+    req<{ refs: Array<{ key: string; portfolios: Array<{ portfolio_id: number; name: string; is_demo: boolean }> }> }>(
+      "/api/admin/assets/portfolio-refs",
+    ),
   refreshAdminAssetStatus: () =>
     req<{ ok: boolean }>("/api/admin/assets/refresh-status", { method: "POST" }),
   syncAllAssets: () =>
@@ -852,13 +980,21 @@ export const api = {
     ),
   saveAdminAsset: (input: {
     symbol: string; source: string; name: string; category?: string | null; start_date?: string | null; is_deleted?: number; adjust?: string | null;
-  }) => req<{ ok: boolean }>("/api/admin/assets", { method: "POST", body: JSON.stringify(input) }),
+  }) =>
+    req<{ ok: boolean; task_id?: string | null; ingest_queued?: boolean }>(
+      "/api/admin/assets",
+      { method: "POST", body: JSON.stringify(input) },
+    ),
   deleteAdminAsset: (source: string, symbol: string) =>
     req<{ ok: boolean }>(`/api/admin/assets/${encodeURIComponent(source)}/${encodeURIComponent(symbol)}`, { method: "DELETE" }),
-  probeAdminAsset: (source: string, symbol: string) =>
-    req<{ ok: boolean; rows: number; first_date?: string; last_date?: string; elapsed_ms: number }>(
+  probeAdminAsset: (source: string, symbol: string, extra?: Record<string, unknown>) =>
+    req<{
+      ok: boolean; rows: number; first_date?: string; last_date?: string; elapsed_ms: number;
+      /** 结论类别: ok=读到数据; unreachable=接口可达但本次被反爬/限频挡住; invalid=真实错误 */
+      probe_kind?: "ok" | "unreachable" | "invalid";
+    }>(
       `/api/admin/assets/${encodeURIComponent(source)}/${encodeURIComponent(symbol)}/probe`,
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify({ extra_params: extra ?? {} }) },
     ),
   syncAdminAsset: (source: string, symbol: string) =>
     req<{ ok: boolean; status: string; rows: number; detail: string }>(

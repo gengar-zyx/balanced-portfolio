@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .api_tokens import ALLOWED_SCOPES
 
 Quadrant = str  # overheat / stagflation / recovery / recession
 Method = str
@@ -59,6 +63,19 @@ class PortfolioPayloadBase(BaseModel):
             raise ValueError("单资产最大权重须在 (0, 1] 之间")
         return v
 
+    @field_validator(
+        "max_weight", "rebalance_band", "risk_free_rate",
+        "fee_rate", "slippage_rate", "stamp_duty_rate",
+    )
+    @classmethod
+    def _round4(cls, v: Optional[float]) -> Optional[float]:
+        """数值统一 round4, 与 repositories._r4(Decimal HALF_UP, PG numeric round)同口径,
+        拦截前端 toFixed/百分号换算的浮点 epsilon(如 0.07000000000000001)。"""
+        if v is None:
+            return None
+        d = Decimal(str(float(v))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        return float(d)
+
     @field_validator("risk_free_rate")
     @classmethod
     def _risk_free_default(cls, v: Optional[float]) -> Optional[float]:
@@ -95,20 +112,60 @@ class ChangePasswordIn(BaseModel):
 class CreateUserIn(BaseModel):
     email: str
     password: str
+    portfolio_limit: Optional[int] = Field(default=3, ge=0)  # null = 无限
+    can_manage_assets: bool = False
+
+
+class ApiTokenCreateIn(BaseModel):
+    """超管签发对外 API token 的请求体。"""
+
+    name: str = Field(min_length=1, max_length=100)
+    scopes: list[str] = Field(default_factory=lambda: ["quotes"])
+    expires_at: Optional[datetime] = None
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("token 名称不能为空")
+        return v
+
+    @field_validator("scopes")
+    @classmethod
+    def _validate_scopes(cls, v: list[str]) -> list[str]:
+        values = [s.strip() for s in v if s.strip()]
+        if not values:
+            raise ValueError("至少选择一个 scope")
+        invalid = sorted(set(values) - ALLOWED_SCOPES)
+        if invalid:
+            raise ValueError(f"非法 scope: {', '.join(invalid)}")
+        return list(dict.fromkeys(values))
+
+
+class ApiTokenOut(BaseModel):
+    """token 元数据（不含明文与 hash）。"""
+
+    token_id: UUID
+    name: str
+    prefix: str
+    scopes: list[str]
+    user_id: Optional[int] = None
+    expires_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    last_used_at: Optional[datetime] = None
+    created_by: Optional[int] = None
+    created_at: datetime
 
 
 class UpdateUserIn(BaseModel):
     portfolio_limit: Optional[int] = None
     status: Optional[str] = None
+    can_manage_assets: Optional[bool] = None
 
 
 class SetDemoIn(BaseModel):
     is_demo: bool
-
-
-class PortfolioMetaIn(BaseModel):
-    name: str
-    description: str
 
 
 class CopyPortfolioIn(BaseModel):
@@ -143,6 +200,32 @@ class AssetAdminIn(BaseModel):
 
 class AssetSelectableIn(BaseModel):
     selectable: bool
+
+
+class AssetProbeIn(BaseModel):
+    """probe 端点可选 body: 数据源适配器 extra 透传(如 ETF 的 adjust / 债券的 indicator)。"""
+    extra_params: dict = Field(default_factory=dict)
+
+
+class CoverageAssetIn(BaseModel):
+    """覆盖预览的最小资产标识(只有 key 两件套)。
+
+    刻意不复用 `AssetIn`: 它的 `quadrant` 是必填, 而覆盖判定与象限无关 ——
+    复用会逼前端为「只是预览一下」而补一个无意义的象限字段。
+    """
+    symbol: str
+    source: str
+
+
+class CoveragePreviewIn(BaseModel):
+    """「保存并重算」前预览: 这批资产在给定回测起点下是否已被行情覆盖。
+
+    lookback 与组合编辑表单里的一致(默认 156); min_window 不对外暴露 —— 它是
+    服务端参数(BP_MIN_WINDOW), 由端点自己注入, 免得两个口径。
+    """
+    assets: list[CoverageAssetIn]
+    start_date: date
+    lookback_days: int = Field(default=156, ge=2)
 
 
 class TaskOut(BaseModel):
@@ -211,3 +294,82 @@ class ResultOut(BaseModel):
     method: Optional[str] = None
     available_methods: list[str] = []
     method_summaries: list[dict] = []
+
+
+# ---------------------------------------------------------------------------
+# P4 一篮子资产风险平价（/api/basket/*）
+# ---------------------------------------------------------------------------
+class BasketAssetIn(BaseModel):
+    """篮子成分的最小标识。与象限无关，故不含 quadrant 字段。"""
+
+    symbol: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+
+    @field_validator("symbol", "source")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("symbol/source 不能为空")
+        return v
+
+
+class BasketOptimizeIn(BaseModel):
+    """POST /api/basket/optimize 请求体。"""
+
+    assets: list[BasketAssetIn] = Field(min_length=1, max_length=64)
+    method: str = "risk_parity"
+    lookback_days: int = Field(default=156, ge=2, le=5000)
+    risk_free: float = Field(default=0.0, allow_inf_nan=False)
+    risk_budget: Optional[dict[str, float]] = None
+    start: Optional[date] = None
+    end: Optional[date] = None
+
+    @model_validator(mode="after")
+    def _check_date_range(self):
+        if self.start is not None and self.end is not None and self.start > self.end:
+            raise ValueError("start 不能晚于 end")
+        return self
+
+
+class BasketBacktestIn(BasketOptimizeIn):
+    """POST /api/basket/backtest 请求体：优化参数 + 再平衡漂移带 + 交易成本。
+
+    交易成本默认与 `quant/basket.py` 的 DEFAULT_* 常量一致（佣金 0.03%、滑点 0.10%、
+    卖出印花税 0.10%），保证回测/服务端重算/前端展示都是「扣费后」口径。
+    """
+
+    rebalance_band: float = Field(default=0.05, ge=0.0, le=1.0)
+    # 手续费/滑点（双边，按换手）；印花税（卖出单边）。
+    fee_rate: float = Field(default=0.0003, ge=0.0, le=0.1)
+    slippage_rate: float = Field(default=0.001, ge=0.0, le=0.1)
+    stamp_duty_rate: float = Field(default=0.001, ge=0.0, le=0.01)
+
+
+# ---------------------------------------------------------------------------
+# 一篮子资产持久化（/api/baskets/*）
+# ---------------------------------------------------------------------------
+class BasketSaveIn(BaseModel):
+    """POST /api/baskets：保存当前篮子配置。"""
+
+    name: str = Field(min_length=1, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=500)
+    method: str = "risk_parity"
+    assets: list[BasketAssetIn] = Field(min_length=1, max_length=64)
+    params: dict = Field(default_factory=dict)
+    latest_result: Optional[dict] = None
+
+
+class BasketUpdateIn(BaseModel):
+    """PATCH /api/baskets/{id}：改名 / 改描述 / 改参数。"""
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=500)
+    method: Optional[str] = None
+    assets: Optional[list[BasketAssetIn]] = None
+    params: Optional[dict] = None
+    latest_result: Optional[dict] = None
+
+
+class BasketCopyIn(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=80)

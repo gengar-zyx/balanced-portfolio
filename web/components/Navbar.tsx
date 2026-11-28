@@ -18,6 +18,7 @@ import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
 
 const NAV_LINKS = [
+  { href: "/valuation", label: "指数估值" },
   { href: "/dashboard", label: "风险平价回测" },
   { href: "/cffex", label: "股指期货看板" },
   { href: "/crypto", label: "加密货币看板" },
@@ -25,12 +26,22 @@ const NAV_LINKS = [
   { href: "/methodology", label: "方法论" },
 ] as const;
 
-function navLinkClass(pathname: string, href: string) {
-  return pathname === href
+function isActiveLink(pathname: string, href: string) {
+  return (
+    pathname === href
     || (href === "/dashboard" && pathname.startsWith("/dashboard"))
     || (href === "/otc-derivatives-pricing" && (pathname === "/otc-derivatives-pricing" || pathname === "/otc-pricing"))
-    ? "text-foreground"
-    : "text-muted-foreground hover:text-foreground";
+  );
+}
+
+// 焦点环与 hover 共用同一套语义色；键盘用户可清晰看到当前聚焦的导航项。
+const NAV_FOCUS_CLASS =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+
+function navLinkClass(pathname: string, href: string) {
+  return isActiveLink(pathname, href)
+    ? "bg-accent text-foreground"
+    : "text-muted-foreground hover:text-foreground hover:bg-accent/60";
 }
 
 export function Navbar() {
@@ -39,7 +50,7 @@ export function Navbar() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const pathname = usePathname();
   const {
-    email, isSuperAdmin, totpEnabled, mustSetup2fa,
+    email, isSuperAdmin, canManageAssets, totpEnabled, mustSetup2fa,
     login, logout, changePassword, refresh,
   } = useAuth();
 
@@ -51,8 +62,10 @@ export function Navbar() {
 
   const links = [
     ...NAV_LINKS,
-    ...(isSuperAdmin ? [
+    ...(canManageAssets ? [
       { href: "/admin/assets" as const, label: "资产管理" },
+    ] : []),
+    ...(isSuperAdmin ? [
       { href: "/admin/users" as const, label: "用户管理" },
     ] : []),
   ];
@@ -63,7 +76,7 @@ export function Navbar() {
       <Setup2faDialog open onOpenChange={() => {}} onDone={refresh} forced />
     )}
     <header className="sticky top-0 z-50 w-full border-b border-border bg-background/80 backdrop-blur-md">
-      <div className="container mx-auto max-w-7xl xl:px-0 lg:px-0 md:px-4 sm:px-6 flex h-14 sm:h-16 items-center justify-between gap-3">
+      <div className="container mx-auto max-w-[1600px] px-4 sm:px-6 lg:px-8 flex h-14 sm:h-16 items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
             <SheetTrigger asChild>
@@ -80,12 +93,13 @@ export function Navbar() {
               <SheetHeader className="border-b border-border px-5 py-4 text-left">
                 <SheetTitle className="text-base font-semibold tracking-tight">Balanced Portfolio</SheetTitle>
               </SheetHeader>
-              <nav className="flex flex-col px-3 py-3 gap-0.5">
+              <nav className="flex flex-col p-3 gap-1">
                 {links.map(({ href, label }) => (
                   <SheetClose asChild key={href}>
                     <Link
                       href={href}
-                      className={`rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${navLinkClass(pathname, href)}`}
+                      aria-current={isActiveLink(pathname, href) ? "page" : undefined}
+                      className={`rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${NAV_FOCUS_CLASS} ${navLinkClass(pathname, href)}`}
                     >
                       {label}
                     </Link>
@@ -95,17 +109,18 @@ export function Navbar() {
             </SheetContent>
           </Sheet>
 
-          <Link href="/" className="font-bold tracking-tight text-base sm:text-lg flex items-center gap-2 shrink-0">
+          <Link href="/" className={`font-bold tracking-tight text-base sm:text-lg flex items-center gap-2 shrink-0 rounded-md ${NAV_FOCUS_CLASS}`}>
             <div className="w-6 h-6 rounded bg-primary text-primary-foreground flex items-center justify-center text-xs shrink-0">BP</div>
             <span className="hidden sm:inline whitespace-nowrap">Balanced Portfolio</span>
           </Link>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium ml-4">
+          <nav className="hidden md:flex items-center gap-1 text-sm font-medium ml-4 whitespace-nowrap min-w-0 overflow-x-auto overscroll-x-contain">
             {links.map(({ href, label }) => (
               <Link
                 key={href}
                 href={href}
-                className={`transition-colors ${navLinkClass(pathname, href)}`}
+                aria-current={isActiveLink(pathname, href) ? "page" : undefined}
+                className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 transition-colors ${NAV_FOCUS_CLASS} ${navLinkClass(pathname, href)}`}
               >
                 {label}
               </Link>

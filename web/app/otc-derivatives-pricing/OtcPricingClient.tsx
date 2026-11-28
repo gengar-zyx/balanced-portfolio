@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTheme } from "next-themes";
+import { toast } from "sonner";
 import {
   Activity, Bookmark, Calculator, HelpCircle, LineChart, Loader2, RefreshCw, Search, Star, Trash2, TrendingUp, Lock,
   Check, ChevronsUpDown, ArrowUpDown, ArrowUp, ArrowDown, CalendarIcon,
@@ -15,6 +16,9 @@ import {
 import { useAuth } from "@/lib/auth";
 import { EChart } from "@/components/EChart";
 import { MiniTradingCalendar } from "@/components/MiniTradingCalendar";
+import { ChartSkeleton, TableSkeleton } from "@/components/ui/loading";
+import { EmptyState } from "@/components/ui/empty-state";
+import { REVEAL_CLASS, revealStyle } from "@/components/ui/reveal";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,7 +39,18 @@ import {
 import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger,
 } from "@/components/ui/dialog";
-import { cn } from "@/components/ui/utils";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { cn } from "@/lib/utils";
+import { getChartTheme } from "@/lib/chart-theme";
 
 const INPUT_BG = "bg-background";
 
@@ -106,8 +121,9 @@ function fmtMoney2(x: number | null | undefined): string {
 
 function statusBadgeClass(status: string | null): string {
   switch (status) {
-    case "knocked_out": return "bg-down/10 text-down border-down/20";
-    case "knocked_in": return "bg-up/10 text-up border-up/20";
+    // 敲出/敲入是状态事件而非方向性涨跌, 用状态语义色: 敲出=destructive(设计规范), 敲入=warning。
+    case "knocked_out": return "bg-destructive/10 text-destructive border-destructive/20";
+    case "knocked_in": return "bg-warning/10 text-warning border-warning/20";
     case "expired": return "bg-muted text-muted-foreground border-border";
     default: return "bg-primary/10 text-primary border-primary/20";
   }
@@ -324,6 +340,7 @@ export function OtcPricingClient() {
 
   // -------------------- 簿记 --------------------
   const [deals, setDeals] = useState<OtcDeal[]>([]);
+  const [dealsLoading, setDealsLoading] = useState(true);
   const [dealName, setDealName] = useState("");
   const [dealFilterProduct, setDealFilterProduct] = useState<string>("all");
   const [dealFilterSymbol, setDealFilterSymbol] = useState("");
@@ -380,7 +397,11 @@ export function OtcPricingClient() {
   };
 
   const loadDeals = useCallback(() => {
-    api.otcListDeals().then((r) => setDeals(r.deals)).catch(() => {});
+    setDealsLoading(true);
+    api.otcListDeals()
+      .then((r) => setDeals(r.deals))
+      .catch(() => {})
+      .finally(() => setDealsLoading(false));
   }, []);
   useEffect(() => { if (ready) loadDeals(); }, [ready, loadDeals]);
 
@@ -485,6 +506,8 @@ export function OtcPricingClient() {
   }, []);
 
   const [repricingId, setRepricingId] = useState<number | null>(null);
+  /** 待删除簿记（危险确认走 AlertDialog，禁止原生 confirm）。 */
+  const [deleteTarget, setDeleteTarget] = useState<OtcDeal | null>(null);
   const repriceDeal = useCallback(async (deal: OtcDeal) => {
     setRepricingId(deal.deal_id);
     try {
@@ -498,11 +521,17 @@ export function OtcPricingClient() {
     }
   }, [loadDeals]);
 
-  const deleteDeal = useCallback(async (deal: OtcDeal) => {
-    if (!confirm(`删除簿记「${deal.name}」?`)) return;
-    try { await api.otcDeleteDeal(deal.deal_id); loadDeals(); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-  }, [loadDeals]);
+  const deleteDeal = useCallback(async () => {
+    if (!deleteTarget) return;
+    try {
+      await api.otcDeleteDeal(deleteTarget.deal_id);
+      loadDeals();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeleteTarget(null);
+    }
+  }, [deleteTarget, loadDeals]);
 
   const viewExampleResult = useCallback((deal: OtcDeal) => {
     if (deal.last_result) {
@@ -520,13 +549,14 @@ export function OtcPricingClient() {
   }, [loadDeals]);
 
   // -------------------- 图表配色 --------------------
+  const theme = useMemo(() => getChartTheme(isDark), [isDark]);
   const chartColors = useMemo(() => ({
-    text: isDark ? "#A1A1A1" : "#666666",
-    axis: isDark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.1)",
-    split: isDark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.05)",
-    cardBg: isDark ? "#161616" : "#ffffff",
-    fg: isDark ? "#EDEDED" : "#171717",
-  }), [isDark]);
+    text: theme.subtext,
+    axis: theme.axisLine,
+    split: theme.splitLine,
+    cardBg: theme.tooltipBg,
+    fg: theme.text,
+  }), [theme]);
 
   // -------------------- 示意图 option --------------------
   const pathOption = useMemo(() => {
@@ -574,7 +604,7 @@ export function OtcPricingClient() {
     if (c.baseline_line?.length) {
       markLineData.push({
         yAxis: c.s0, name: "100%基准",
-        lineStyle: { type: "solid", color: "#94a3b8", width: 1 },
+        lineStyle: { type: "solid", color: theme.otc.neutral, width: 1 },
         label: { ...labelStyle(chartColors.text), formatter: `100% · ${fmtLvlInt(c.s0)}` },
       });
     }
@@ -582,8 +612,8 @@ export function OtcPricingClient() {
     if (c.ki_line != null) {
       markLineData.push({
         yAxis: c.ki_line, name: "敲入线",
-        lineStyle: { type: "dashed", color: "#ef4444", width: 1.5 },
-        label: { ...labelStyle("#ef4444"), formatter: barrierLabel("敲入", c.ki_line) },
+        lineStyle: { type: "dashed", color: theme.otc.ki, width: 1.5 },
+        label: { ...labelStyle(theme.otc.ki), formatter: barrierLabel("敲入", c.ki_line) },
       });
     }
     // 敲出线: 锁定期后水平线段 (观察日之间上穿不算敲出)
@@ -591,9 +621,9 @@ export function OtcPricingClient() {
       markLineData.push([
         {
           coord: [koStart, c.ko_line],
-          lineStyle: { type: "dashed", color: "#10b981", width: 1.5 },
+          lineStyle: { type: "dashed", color: theme.otc.ko, width: 1.5 },
           label: {
-            ...labelStyle("#10b981"),
+            ...labelStyle(theme.otc.ko),
             formatter: barrierLabel("敲出", c.ko_line),
             position: "end",
           },
@@ -611,11 +641,11 @@ export function OtcPricingClient() {
         name: isTerm ? "观察日·敲出" : "月观察日",
         lineStyle: {
           type: "dotted",
-          color: isTerm ? "#10b981" : (isDark ? "rgba(148,163,184,0.45)" : "rgba(148,163,184,0.55)"),
+          color: isTerm ? theme.otc.ko : theme.otc.obsDotted,
           width: isTerm ? 3 : 2.5,
         },
         label: isTerm
-          ? { formatter: "观察日·敲出", color: "#10b981", fontSize: 9, position: "insideEndTop" }
+          ? { formatter: "观察日·敲出", color: theme.otc.ko, fontSize: 9, position: "insideEndTop" }
           : { show: false },
       });
     }
@@ -633,7 +663,7 @@ export function OtcPricingClient() {
           symbol: "pin",
           symbolSize: 38,
           symbolOffset: isIn ? [0, 8] : [0, -8],
-          itemStyle: { color: isIn ? "#ef4444" : isExpired ? "#94a3b8" : "#10b981" },
+          itemStyle: { color: isIn ? theme.otc.ki : isExpired ? theme.otc.expire : theme.otc.ko },
           label: { show: true, color: "#fff", fontSize: 9, formatter: label },
         };
       });
@@ -652,11 +682,11 @@ export function OtcPricingClient() {
       {
         name: "挂钩指数(存续)", type: "line", yAxisIndex: 0, data: indexDisplay,
         showSymbol: false, smooth: true, connectNulls: false,
-        itemStyle: { color: "#3B82F6" },
-        lineStyle: { width: 2, color: "#3B82F6" },
+        itemStyle: { color: theme.palette[0] },
+        lineStyle: { width: 2, color: theme.palette[0] },
         markLine: { symbol: "none", data: markLineData },
         markArea: c.lock_area ? {
-          itemStyle: { color: isDark ? "rgba(234,179,8,0.12)" : "rgba(234,179,8,0.14)" },
+          itemStyle: { color: theme.otc.lockFill },
           label: { show: true, color: chartColors.text, fontSize: 10, position: "top", formatter: "锁定期" },
           data: [[{ xAxis: c.lock_area[0] }, { xAxis: c.lock_area[1] }]],
         } : undefined,
@@ -667,12 +697,12 @@ export function OtcPricingClient() {
       series.push({
         name: "盈亏", type: "line", yAxisIndex: 1, data: pnlData,
         showSymbol: false, smooth: true, connectNulls: true,
-        itemStyle: { color: "#f59e0b" },
-        lineStyle: { width: 2, color: "#f59e0b" },
+        itemStyle: { color: theme.otc.pnl },
+        lineStyle: { width: 2, color: theme.otc.pnl },
       });
     }
     return {
-      color: ["#3B82F6", "#f59e0b"],
+      color: [theme.palette[0], theme.otc.pnl],
       tooltip: {
         trigger: "axis", backgroundColor: chartColors.cardBg, borderColor: chartColors.axis,
         textStyle: { color: chartColors.fg, fontFamily: "monospace" }, axisPointer: { type: "cross" },
@@ -728,7 +758,7 @@ export function OtcPricingClient() {
       ],
       series,
     };
-  }, [result, chartColors, isDark]);
+  }, [result, chartColors, theme]);
 
   // -------------------- 波动率 --------------------
   const [volSymbols, setVolSymbols] = useState<string[]>(["000905", "000852"]);
@@ -766,7 +796,7 @@ export function OtcPricingClient() {
       dates = dates.filter((d) => d >= cutIso);
     }
     const idx = new Map(dates.map((d, i) => [d, i]));
-    const palette = ["#3B82F6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"];
+    const palette = theme.palette;
     const series = symbols.map((sym, i) => {
       const arr: (number | null)[] = new Array(dates.length).fill(null);
       for (const p of volData[sym].windows[String(volWindow)] || []) {
@@ -798,7 +828,7 @@ export function OtcPricingClient() {
       dataZoom: [{ type: "inside" }, { type: "slider", height: 16, bottom: 10 }],
       series,
     };
-  }, [volData, volWindow, volRangeYears, chartColors]);
+  }, [volData, volWindow, volRangeYears, chartColors, theme]);
 
   const indexUnderlyings = underlyings;
 
@@ -815,13 +845,16 @@ export function OtcPricingClient() {
     v == null || !Number.isFinite(v) ? "—" : v.toLocaleString("zh-CN");
 
   return (
-    <div className="flex-1 px-4 py-4 sm:p-6 max-w-7xl mx-auto w-full min-w-0 space-y-4 sm:space-y-6">
+    <div className="flex-1 px-4 py-4 sm:p-6 max-w-[1600px] mx-auto w-full min-w-0 space-y-4 sm:space-y-6">
       {/* 顶部标题 + 迷你日历 */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 bg-card border border-border rounded-xl shadow-sm p-5 space-y-3">
-          <div className="flex items-center gap-2">
+        <div className="lg:col-span-2 bg-card border border-border rounded-xl p-5 space-y-3">
+          {/* 标题行放不下时整枚徽章换到下一行, 而不是被 overflow-x: clip 裁掉尾字 */}
+          <div className="flex items-center gap-2 flex-wrap">
             <TrendingUp className="w-5 h-5 text-primary" />
-            <h1 className="text-xl font-semibold tracking-tight">场外衍生品定价</h1>
+            <h1 className="text-xl font-semibold tracking-tight">
+              场外衍生品定价
+            </h1>
             <Badge variant="secondary" className="font-normal">Monte Carlo 方法解析求PV和Greeks</Badge>
           </div>
           <p className="text-sm text-muted-foreground leading-relaxed">
@@ -832,8 +865,10 @@ export function OtcPricingClient() {
             {OTC_PRODUCTS.map((p) => (
               <button
                 key={p.value}
+                type="button"
+                aria-pressed={product === p.value}
                 onClick={() => switchProduct(p.value)}
-                className={`px-3 py-1.5 rounded-full text-sm border transition-colors ${
+                className={`rounded-full border px-3 py-1.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
                   product === p.value
                     ? "bg-primary text-primary-foreground border-primary"
                     : "border-border text-muted-foreground hover:text-foreground hover:border-foreground/30"
@@ -882,7 +917,7 @@ export function OtcPricingClient() {
             </Button>
           </div>
         </CardHeader>
-        <CardContent className={`p-5 space-y-5 ${!canPrice ? "opacity-60 pointer-events-none select-none" : ""}`}>
+        <CardContent className={`p-5 space-y-5 pt-0 sm:pt-0 ${!canPrice ? "opacity-60 pointer-events-none select-none" : ""}`}>
           {/* 通用 */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <FieldSelect label="交易方向" value={f.direction as string} onChange={(v) => set("direction", v)}
@@ -1001,7 +1036,7 @@ export function OtcPricingClient() {
                 {obsDates.map((d) => (
                   <span key={d.effective ?? d.requested}
                     className={`text-[11px] font-mono px-1.5 py-0.5 rounded border ${
-                      d.rolled ? "border-amber-500/40 text-amber-600 dark:text-amber-400" : "border-border text-muted-foreground"
+                      d.rolled ? "border-warning/40 bg-warning/10 text-warning" : "border-border text-muted-foreground"
                     }`}
                     title={d.rolled ? `原 ${d.requested} 递延` : undefined}>
                     {d.effective}{d.rolled ? " ↦" : ""}
@@ -1027,13 +1062,13 @@ export function OtcPricingClient() {
 
       {/* 定价结果 */}
       {result && (
-        <Card>
+        <Card className={REVEAL_CLASS} style={revealStyle(0)}>
           <CardHeader className="border-b border-border/60 pb-4">
             <CardTitle className="text-base flex items-center gap-2">
               <LineChart className="w-4 h-4 text-primary" /> 定价结果
             </CardTitle>
           </CardHeader>
-          <CardContent className="p-5">
+          <CardContent className="p-5 pt-0 sm:pt-0">
             <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-5">
               <div className="space-y-1">
                 <div className="text-xs text-muted-foreground">公允价值 (PV)</div>
@@ -1090,7 +1125,7 @@ export function OtcPricingClient() {
 
       {/* 收益-波动示意图 */}
       {result && pathOption && (
-        <Card>
+        <Card className={REVEAL_CLASS} style={revealStyle(60)}>
           <CardHeader className="border-b border-border/60 pb-4">
             <CardTitle className="text-base flex items-center gap-2">
               <Activity className="w-4 h-4 text-primary" /> 收益-波动示意图
@@ -1102,7 +1137,7 @@ export function OtcPricingClient() {
               标记点仅表示已发生的敲入 / 敲出·终止; 橙线为累计盈亏。
             </p>
           </CardHeader>
-          <CardContent className="p-3 sm:p-5">
+          <CardContent className="p-3 sm:p-5 pt-0 sm:pt-0">
             <EChart option={pathOption} style={{ height: 420, width: "100%" }} />
           </CardContent>
         </Card>
@@ -1140,13 +1175,24 @@ export function OtcPricingClient() {
             </div>
           )}
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent className="p-0 pt-0 sm:pt-0">
           {deals.length === 0 ? (
-            <div className="p-8 text-center text-sm text-muted-foreground">
-              {isWhitelisted ? "暂无簿记, 定价后点击「存为簿记」保存。" : "暂无示例簿记。登录后可簿记自己的场外期权。"}
-            </div>
+            dealsLoading ? (
+              <TableSkeleton rows={4} columns={9} firstColWidth="w-24" />
+            ) : (
+              <EmptyState
+                compact
+                icon={Bookmark}
+                title={isWhitelisted ? "暂无簿记" : "暂无示例簿记"}
+                description={
+                  isWhitelisted
+                    ? "定价后点击「存为簿记」即可保存条款并跟踪每日估值。"
+                    : "登录后可簿记自己的场外期权；匿名访问可浏览示例簿记结果。"
+                }
+              />
+            )
           ) : filteredDeals.length === 0 ? (
-            <div className="p-8 text-center text-sm text-muted-foreground">无匹配簿记</div>
+            <EmptyState compact title="无匹配簿记" description="调整品种或名称筛选后再试。" />
           ) : (
             <div className="overflow-x-auto">
               <Table>
@@ -1154,23 +1200,23 @@ export function OtcPricingClient() {
                   <TableRow>
                     <TableHead>名称</TableHead>
                     <TableHead>
-                      <button type="button" className="inline-flex items-center" onClick={() => toggleDealSort("product")}>
+                      <button type="button" className="inline-flex items-center rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => toggleDealSort("product")}>
                         品种 <SortIcon k="product" />
                       </button>
                     </TableHead>
                     <TableHead>
-                      <button type="button" className="inline-flex items-center" onClick={() => toggleDealSort("symbol")}>
+                      <button type="button" className="inline-flex items-center rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => toggleDealSort("symbol")}>
                         标的 <SortIcon k="symbol" />
                       </button>
                     </TableHead>
                     <TableHead className="text-right">
-                      <button type="button" className="inline-flex items-center ml-auto" onClick={() => toggleDealSort("notional")}>
+                      <button type="button" className="inline-flex items-center ml-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => toggleDealSort("notional")}>
                         名义本金 <SortIcon k="notional" />
                       </button>
                     </TableHead>
                     <TableHead className="text-right">最新估值</TableHead>
                     <TableHead className="text-right">
-                      <button type="button" className="inline-flex items-center ml-auto" onClick={() => toggleDealSort("pnl")}>
+                      <button type="button" className="inline-flex items-center ml-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => toggleDealSort("pnl")}>
                         盈亏(PnL) <SortIcon k="pnl" />
                       </button>
                     </TableHead>
@@ -1188,7 +1234,9 @@ export function OtcPricingClient() {
                       <TableRow key={d.deal_id}>
                         <TableCell className="font-medium">
                           <div className="flex items-center gap-1.5">
-                            {d.is_example && <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />}
+                            {d.is_example && (
+                              <Star className="w-3.5 h-3.5 text-warning fill-warning" aria-label="示例簿记" />
+                            )}
                             {d.name}
                           </div>
                         </TableCell>
@@ -1221,19 +1269,20 @@ export function OtcPricingClient() {
                             <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => canPrice ? loadDealIntoForm(d) : viewExampleResult(d)}>
                               {canPrice ? "载入" : "查看"}
                             </Button>
-                            <Button variant="ghost" size="icon" className="h-7 w-7" title="重估"
+                            <Button variant="ghost" size="icon" className="h-7 w-7" title="重估" aria-label="重估该簿记"
                               onClick={() => repriceDeal(d)} disabled={repricingId === d.deal_id}>
                               {repricingId === d.deal_id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                             </Button>
                             {isSuperAdmin && (
                               <Button variant="ghost" size="icon" className="h-7 w-7" title={d.is_example ? "取消示例" : "设为示例"}
+                                aria-label={d.is_example ? "取消示例" : "设为示例"}
                                 onClick={() => toggleExample(d)}>
-                                <Star className={`w-3.5 h-3.5 ${d.is_example ? "text-amber-500 fill-amber-500" : ""}`} />
+                                <Star className={`w-3.5 h-3.5 ${d.is_example ? "text-warning fill-warning" : ""}`} />
                               </Button>
                             )}
                             {canEdit && (
-                              <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" title="删除"
-                                onClick={() => deleteDeal(d)}>
+                              <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" title="删除" aria-label="删除该簿记"
+                                onClick={() => setDeleteTarget(d)}>
                                 <Trash2 className="w-3.5 h-3.5" />
                               </Button>
                             )}
@@ -1258,8 +1307,8 @@ export function OtcPricingClient() {
           <div className="flex flex-col sm:flex-row sm:flex-wrap items-start sm:items-center gap-2 pt-2">
             <div className="flex flex-wrap items-center gap-1">
               {OTC_VOL_WINDOWS.map((w) => (
-                <button key={w} onClick={() => setVolWindow(w)}
-                  className={`px-2.5 py-1 rounded-full text-xs border transition-colors ${
+                <button key={w} type="button" aria-pressed={volWindow === w} onClick={() => setVolWindow(w)}
+                  className={`rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
                     volWindow === w ? "bg-primary text-primary-foreground border-primary"
                       : "border-border text-muted-foreground hover:text-foreground"
                   }`}>
@@ -1269,8 +1318,8 @@ export function OtcPricingClient() {
             </div>
             <div className="flex flex-wrap items-center gap-1">
               {([3, 5] as const).map((y) => (
-                <button key={y} type="button" onClick={() => setVolRangeYears(y)}
-                  className={`px-2.5 py-1 rounded-full text-xs border transition-colors ${
+                <button key={y} type="button" aria-pressed={volRangeYears === y} onClick={() => setVolRangeYears(y)}
+                  className={`rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
                     volRangeYears === y ? "bg-primary text-primary-foreground border-primary"
                       : "border-border text-muted-foreground hover:text-foreground"
                   }`}>
@@ -1283,9 +1332,9 @@ export function OtcPricingClient() {
               {OTC_VOL_QUICK.map((q) => {
                 const on = volSymbols.includes(q.symbol);
                 return (
-                  <button key={q.symbol} type="button"
+                  <button key={q.symbol} type="button" aria-pressed={on}
                     onClick={() => setVolSymbols((prev) => on ? prev.filter((s) => s !== q.symbol) : [...prev, q.symbol])}
-                    className={`px-2 py-1 rounded text-xs border transition-colors ${
+                    className={`rounded border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
                       on ? "bg-primary/10 border-primary/40 text-primary" : "border-border text-muted-foreground hover:text-foreground"
                     }`}>
                     {q.label}
@@ -1317,31 +1366,21 @@ export function OtcPricingClient() {
                 </Command>
               </PopoverContent>
             </Popover>
-            {/* {volSymbols.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 w-full">
-                {volSymbols.map((sym) => {
-                  const u = indexUnderlyings.find((x) => x.symbol === sym);
-                  return (
-                    <button key={sym} type="button" onClick={() => setVolSymbols((p) => p.filter((s) => s !== sym))}
-                      className="px-2 py-1 rounded-full text-xs bg-primary/10 border border-primary/30 text-primary">
-                      {u?.name ?? sym} ×
-                    </button>
-                  );
-                })}
-              </div>
-            )} */}
           </div>
         </CardHeader>
-        <CardContent className="p-3 sm:p-5">
+        <CardContent className="p-3 sm:p-5 pt-0 sm:pt-0">
           {volLoading ? (
-            <div className="h-[320px] flex items-center justify-center text-sm text-muted-foreground">
-              <Loader2 className="w-4 h-4 mr-2 animate-spin" /> 计算中…
-            </div>
+            <ChartSkeleton height={360} />
           ) : volOption ? (
             <EChart option={volOption} style={{ height: 360, width: "100%" }} />
           ) : (
-            <div className="h-[320px] flex items-center justify-center text-sm text-muted-foreground">
-              选择一个或多个指数以查看 {volWindow} 日滚动年化波动率
+            <div className="flex h-[360px] items-center justify-center px-4">
+              <EmptyState
+                compact
+                icon={LineChart}
+                title="尚未选择指数"
+                description={`选择一个或多个指数以查看 ${volWindow} 日滚动年化波动率。`}
+              />
             </div>
           )}
         </CardContent>
@@ -1350,6 +1389,32 @@ export function OtcPricingClient() {
       <p className="text-xs text-muted-foreground/70 text-center pb-4">
         定价结果仅供研究参考，不构成投资建议。蒙特卡洛与真实交易系统存在模型/约定差异。
       </p>
+
+      {/* 删除簿记：危险确认统一走 AlertDialog（禁止 window.confirm） */}
+      <AlertDialog
+        open={deleteTarget != null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除簿记</AlertDialogTitle>
+            <AlertDialogDescription>
+              确认删除簿记「{deleteTarget?.name ?? ""}」？其定价历史将一并删除且不可恢复。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={() => void deleteDeal()}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
@@ -1506,7 +1571,7 @@ function DealReorderDialog({ deals, onSaved }: { deals: OtcDeal[]; onSaved: () =
       onSaved();
       setOpen(false);
     } catch (e) {
-      window.alert(String(e instanceof Error ? e.message : e));
+      toast.error(String(e instanceof Error ? e.message : e));
     } finally {
       setBusy(false);
     }

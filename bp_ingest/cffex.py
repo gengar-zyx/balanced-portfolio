@@ -672,9 +672,9 @@ def _ensure_index_data(
             with conn.cursor() as cur:
                 cur.execute("""
                     INSERT INTO bp_index_quote_daily
-                        (trade_date, symbol, source, category, name, close)
-                    VALUES (%s, %s, 'cn_index_sina', 'cn_index', %s, %s)
-                    ON CONFLICT (symbol, source, trade_date) DO UPDATE SET
+                        (trade_date, symbol, source, adjust, category, name, close)
+                    VALUES (%s, %s, 'cn_index_sina', 'bfq', 'cn_index', %s, %s)
+                    ON CONFLICT (symbol, source, adjust, trade_date) DO UPDATE SET
                         close = EXCLUDED.close, updated_at = now()
                 """, (td, idx_sym, sina_sym, _safe_num(close_val)))
             rows_written += 1
@@ -685,6 +685,11 @@ def _ensure_index_data(
             logger.info("指数 %s: 收盘未确认, 跳过今日 %d 行", variety, skipped_unconfirmed)
         logger.info("指数 %s: 写入 %d 行", variety, rows_written)
     except Exception as exc:
+        # 单标的补拉失败不得让事务停在 aborted 状态（否则后续 premium 计算全挂）
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         logger.warning("指数 %s akshare 补拉失败: %s", variety, exc)
 
 
@@ -763,6 +768,7 @@ def cffex_sync(
                 logger.warning("失效 CFFEX 看板缓存失败: %s", exc)
         else:
             logger.info("无新数据, 已是最新")
+        _record_cffex_freshness(conn)
         return stats
 
     conn.commit()
@@ -798,7 +804,32 @@ def cffex_sync(
 
     logger.info("=== 同步完成: contracts=%d premium_days=%d ===",
                 stats["contracts"], stats["premium_days"])
+    _record_cffex_freshness(conn)
     return stats
+
+
+def _record_cffex_freshness(conn: psycopg.Connection) -> None:
+    """同步收尾写入全局数据新鲜度（P0-6）：cffex 类，as_of=合约表最大交易日。
+
+    失败只告警：新鲜度是增强信号，不得让 CFFEX 同步失败/回滚。
+    """
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT max(trade_date) FROM bp_cffex_contract_daily")
+            row = cur.fetchone()
+        as_of = row[0] if row and row[0] is not None else None
+        from bp_api.freshness import record_freshness  # noqa: PLC0415 - 惰性导入
+
+        record_freshness(
+            conn,
+            "cffex",
+            as_of,
+            source="bp_ingest.cffex",
+            meta={"varieties": len(CFFEX_VARIETIES)},
+        )
+        conn.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("写入 CFFEX 数据新鲜度失败（不影响同步结果）", exc_info=True)
 
 
 # ======================================================================

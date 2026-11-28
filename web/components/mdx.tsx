@@ -52,10 +52,10 @@ export const mdxComponents = {
 // QuadrantGrid: 达利欧四象限 2x2 彩色卡片
 // ---------------------------------------------------------------------
 const QUADRANTS: { key: string; label: string; assets: string; tone: string }[] = [
-  { key: "overheat", label: "过热（通胀↑ 增长↑）", assets: "国内宽基、商品", tone: "text-up" },
-  { key: "stagflation", label: "滞胀（通胀↑ 增长↓）", assets: "黄金、商品、海外宽基、红利", tone: "text-weak" },
-  { key: "recovery", label: "复苏（通胀↓ 增长↑）", assets: "国内宽基、商品、红利、债券", tone: "text-primary" },
-  { key: "recession", label: "衰退（通胀↓ 增长↓）", assets: "红利、债券、海外宽基、黄金", tone: "text-down" },
+  { key: "overheat", label: "过热（通胀↑ 增长↑）", assets: "国内宽基、商品", tone: "text-warning" },
+  { key: "stagflation", label: "滞胀（通胀↑ 增长↓）", assets: "黄金、商品、海外宽基、红利", tone: "text-destructive" },
+  { key: "recovery", label: "复苏（通胀↓ 增长↑）", assets: "国内宽基、商品、红利、债券", tone: "text-success" },
+  { key: "recession", label: "衰退（通胀↓ 增长↓）", assets: "红利、债券、海外宽基、黄金", tone: "text-weak" },
 ];
 
 export function QuadrantGrid() {
@@ -77,8 +77,8 @@ export function QuadrantGrid() {
 type CalloutType = "info" | "warning" | "tip";
 const CALLOUT_STYLE: Record<CalloutType, { bar: string; title: string }> = {
   info: { bar: "bg-primary", title: "说明" },
-  warning: { bar: "bg-amber-500", title: "注意" },
-  tip: { bar: "bg-emerald-500", title: "提示" },
+  warning: { bar: "bg-warning", title: "注意" },
+  tip: { bar: "bg-success", title: "提示" },
 };
 
 export function Callout({
@@ -125,7 +125,7 @@ export function DocsLayout({
 }) {
   return (
     <div className="mx-auto max-w-screen">
-      <div className="relative flex items-start gap-16 mx-auto px-4 sm:px-6 py-8 sm:py-12 max-w-6xl">
+      <div className="relative flex items-start gap-16 mx-auto px-4 sm:px-6 py-8 sm:py-12 max-w-6xl animate-in fade-in-0 duration-200 motion-reduce:animate-none">
         <div className="min-w-0 flex-1 mx-auto">{children}</div>
         {toc.length > 0 && <DocsToc items={toc} />}
       </div>
