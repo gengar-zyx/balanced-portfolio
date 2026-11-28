@@ -74,6 +74,7 @@ services:
       target: web
       args:
         BP_API_BASE: http://api:8000
+        BP_SITE_URL: ${BP_SITE_URL:-}
     env_file: .env
     environment:
       BP_API_BASE: http://api:8000
