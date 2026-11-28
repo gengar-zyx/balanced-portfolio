@@ -1,0 +1,239 @@
+# =====================================================================
+# Balanced Portfolio - TrueNAS SCALE 自包含 Docker Compose 部署配置
+# =====================================================================
+# 使用方式（TrueNAS SCALE -> Apps -> Discover Apps -> Install via YAML）：
+#   1. 确认宿主机数据集/目录已创建：
+#        /mnt/storage/applications/balanced-portfolio/postgres
+#        /mnt/storage/applications/balanced-portfolio/redis
+#        /mnt/storage/applications/balanced-portfolio/backups
+#   2. 修改下方【必填】密钥/密码、TrueNAS 访问地址，以及飞书/MCP 参数。
+#   3. 直接粘贴整份 YAML 安装即可（纯镜像部署，无需本地仓库或挂载 ./ddl，
+#      migrate 容器会在首次空库启动时自动执行内置 schema.sql 与全部增量迁移）。
+#   4. 启动后访问：http://<TrueNAS-IP>:38421
+#      （Web 容器已内置代理 /api/* 与 /mcp 到内网 api:8000）
+# =====================================================================
+
+# ----- 集中修改区（修改此处会自动同步到所有相关容器） -----
+x-pg-database: &pg-database "balanced_portfolio"
+x-pg-user: &pg-user "postgres"
+x-pg-password: &pg-password "REPLACE_WITH_STRONG_DB_PASSWORD"
+# JWT 密钥至少 32 字符，可用 `openssl rand -hex 32` 生成
+x-jwt-secret: &jwt-secret "REPLACE_WITH_AT_LEAST_32_CHAR_RANDOM_JWT_SECRET"
+# 内部缓存失效令牌（32+ 字符，仅用字母数字_-，勿含 $）
+x-revalidate-token: &revalidate-token "REPLACE_WITH_32_CHAR_REVALIDATE_TOKEN"
+# 替换为你的 TrueNAS IP 或反代域名（含端口 38421，如果走反代则填反代 HTTPS 域名）
+x-site-url: &site-url "http://192.168.1.100:38421"
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-backend-env: &backend-env
+  TZ: "Asia/Shanghai"
+  # 数据库与队列（容器内网）
+  PGHOST: "db"
+  PGPORT: "5432"
+  PGDATABASE: *pg-database
+  PGUSER: *pg-user
+  PGPASSWORD: *pg-password
+  REDIS_URL: "redis://redis:6379/0"
+  CELERY_BROKER_URL: "redis://redis:6379/0"
+  CELERY_RESULT_BACKEND: "redis://redis:6379/0"
+  BP_WEB_BASE: "http://web:3000"
+  BP_INTERNAL_REVALIDATE_TOKEN: *revalidate-token
+
+  # 单用户免登录模式（个人 NAS 打开即管理员）
+  BP_SINGLE_USER_MODE: "true"
+  BP_ADMIN_EMAIL: "admin@nas.local"
+  BP_JWT_SECRET: *jwt-secret
+  BP_JWT_EXPIRE_HOURS: "168"
+  BP_CORS_ORIGINS: "http://localhost:38421,http://127.0.0.1:38421,http://192.168.1.100:38421"
+
+  # 并发与定时任务（适合 NAS 长期稳定运行）
+  BP_TASK_MODE: "celery"
+  BP_CELERY_CONCURRENCY: "1"
+  BP_BACKTEST_METHOD_WORKERS: "1"
+  BP_INGEST_SKIP_CELERY_DUPLICATES: "1"
+  BP_ENABLE_DAILY_AUDIT_SCHEDULE: "true"
+  BP_ENABLE_MVI_SCHEDULE: "true"
+
+  # 统一行情 ETL（已启用）
+  BP_ETL_MODE: "on"
+  BP_ETL_PG_LOCK: "1"
+  BP_ETL_WORKERS: "2"
+  BP_ETL_LOG_LEVEL: "INFO"
+  BP_ETL_RELAY_SG: ""
+  BP_ETL_RELAY2: ""
+  BP_ETL_REBUILD_START: "0100"
+  BP_ETL_REBUILD_END: "0500"
+
+  # 飞书调仓通知 + 飞书长连接机器人（填入 App ID / Secret / Chat ID 后生效；留空则安静待机）
+  BP_FEISHU_APP_ID: ""
+  BP_FEISHU_APP_SECRET: ""
+  BP_FEISHU_CHAT_ID: ""
+  BP_FEISHU_COMMANDS_ENABLED: "true"
+  BP_FEISHU_IDLE_WHEN_DISABLED: "1"
+  BP_FEISHU_NOTIFY_MAX_ATTEMPTS: "5"
+  BP_FEISHU_NOTIFY_TIMEOUT_SECONDS: "10"
+  BP_FEISHU_COMMAND_MAX_ATTEMPTS: "5"
+
+  # MCP Agent 访问（请把 TrueNAS 实际 IP:38421 或反代域名追加到 ALLOWED_HOSTS / ALLOWED_ORIGINS）
+  BP_MCP_ENABLED: "true"
+  BP_MCP_ALLOWED_HOSTS: "localhost,localhost:*,127.0.0.1,127.0.0.1:*,api,api:8000,192.168.1.100:38421"
+  BP_MCP_ALLOWED_ORIGINS: "http://localhost:38421,http://127.0.0.1:38421,http://192.168.1.100:38421"
+  BP_AGENT_TOKEN_PEPPER: ""
+  BP_MCP_RATE_LIMIT_RPM: "120"
+
+x-backend: &backend
+  image: ghcr.io/gengar-zyx/balanced-portfolio-backend:latest
+  environment:
+    <<: *backend-env
+  logging: *default-logging
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  db:
+    image: timescale/timescaledb:latest-pg18
+    environment:
+      TZ: "Asia/Shanghai"
+      POSTGRES_DB: *pg-database
+      POSTGRES_USER: *pg-user
+      POSTGRES_PASSWORD: *pg-password
+    volumes:
+      - /mnt/storage/applications/balanced-portfolio/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging: *default-logging
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      TZ: "Asia/Shanghai"
+    volumes:
+      - /mnt/storage/applications/balanced-portfolio/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *default-logging
+    restart: unless-stopped
+
+  migrate:
+    image: ghcr.io/gengar-zyx/balanced-portfolio-backend:latest
+    environment:
+      <<: *backend-env
+    command: ["python", "scripts/run_docker_migrations.py"]
+    depends_on:
+      db:
+        condition: service_healthy
+    logging: *default-logging
+    restart: "no"
+
+  api:
+    <<: *backend
+    command: ["uvicorn", "bp_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    <<: *backend
+    command:
+      - sh
+      - -c
+      - exec celery -A bp_api.workers.celery_app worker --loglevel=INFO --concurrency=$${BP_CELERY_CONCURRENCY:-1}
+
+  beat:
+    <<: *backend
+    command: ["celery", "-A", "bp_api.workers.celery_app", "beat", "--loglevel=INFO"]
+
+  ingest:
+    <<: *backend
+    command: ["python", "-m", "bp_ingest", "schedule"]
+
+  etl:
+    <<: *backend
+    command: ["python", "-m", "bp_etl", "service"]
+
+  feishu-bot:
+    <<: *backend
+    command: ["python", "-m", "bp_api.feishu_bot"]
+
+  web:
+    image: ghcr.io/gengar-zyx/balanced-portfolio-web:latest
+    environment:
+      TZ: "Asia/Shanghai"
+      BP_API_BASE: "http://api:8000"
+      BP_SITE_URL: *site-url
+      BP_SESSION_MAX_AGE_DAYS: "7"
+      BP_INTERNAL_REVALIDATE_TOKEN: *revalidate-token
+    ports:
+      - "38421:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+    depends_on:
+      api:
+        condition: service_healthy
+    logging: *default-logging
+    restart: unless-stopped
+
+  backup:
+    image: timescale/timescaledb:latest-pg18
+    environment:
+      TZ: "Asia/Shanghai"
+      PGHOST: "db"
+      PGPORT: "5432"
+      PGDATABASE: *pg-database
+      PGUSER: *pg-user
+      PGPASSWORD: *pg-password
+      BP_BACKUP_KEEP_DAYS: "14"
+      BP_BACKUP_TIME_HHMM: "0415"
+    volumes:
+      - /mnt/storage/applications/balanced-portfolio/backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        while true; do
+          now_hm="$$(date +%H%M)"
+          if [ "$$now_hm" = "$$BP_BACKUP_TIME_HHMM" ]; then
+            ts="$$(date +%Y%m%d_%H%M%S)"
+            out="/backups/bp_$${ts}.dump"
+            echo "[backup] dumping to $${out} ..."
+            pg_dump -Fc -Z 6 --no-owner --no-privileges -f "$${out}.tmp" && mv "$${out}.tmp" "$${out}"
+            find /backups -name 'bp_*.dump' -type f -mtime "+$${BP_BACKUP_KEEP_DAYS}" -delete
+            echo "[backup] completed $${out}"
+            sleep 90
+          fi
+          sleep 30
+        done

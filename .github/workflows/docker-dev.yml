@@ -115,6 +115,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
           tags: |
+            type=raw,value=latest
             type=raw,value=dev
             type=sha,prefix=sha-
 

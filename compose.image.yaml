@@ -8,7 +8,7 @@
 #   如需固定到某个 commit 镜像版本，可在 .env 中覆盖 BP_BACKEND_IMAGE / BP_WEB_IMAGE。
 
 x-backend-image: &backend-image
-  image: ${BP_BACKEND_IMAGE:-ghcr.io/gengar-zyx/balanced-portfolio-backend:dev}
+  image: ${BP_BACKEND_IMAGE:-ghcr.io/gengar-zyx/balanced-portfolio-backend:latest}
 
 services:
   migrate:
@@ -33,4 +33,4 @@ services:
     <<: *backend-image
 
   web:
-    image: ${BP_WEB_IMAGE:-ghcr.io/gengar-zyx/balanced-portfolio-web:dev}
+    image: ${BP_WEB_IMAGE:-ghcr.io/gengar-zyx/balanced-portfolio-web:latest}

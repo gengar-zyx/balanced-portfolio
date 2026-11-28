@@ -4,9 +4,11 @@
 行为说明：
 1. 获取 PostgreSQL 咨询锁，避免多容器并发执行迁移。
 2. 创建/检查 `bp_schema_migration` 账本表。
-3. 若账本为空但库中已存在历史表（说明是从旧版 `init-docker.sh` 升级过来的既有 NAS 数据卷），
+3. 若库为全新空库（账本为空且未检测到 `bp_data_source` / 既有哨兵表）且存在 `schema.sql`，
+   自动执行镜像内置 `ddl/schema.sql` 初始化基础表结构（支持 TrueNAS/Portainer 纯镜像部署，无需挂载 `./ddl`）。
+4. 若账本为空但库中已存在历史表（说明是从旧版 `init-docker.sh` 升级过来的既有 NAS 数据卷），
    按哨兵表自动登记既有基线迁移（绝不重复执行历史非幂等 DDL）。
-4. 仅按数值序依次执行尚未登记的增量迁移（`>= 51` 的 `[0-9]*_*.sql` 及 `dev_*.sql`）。
+5. 仅按数值序依次执行尚未登记的增量迁移（`>= 51` 的 `[0-9]*_*.sql` 及 `dev_*.sql`）。
 """
 
 from __future__ import annotations
@@ -102,6 +104,14 @@ def detect_existing_baseline(conn) -> int:
     return 0
 
 
+def has_base_schema(conn) -> bool:
+    """判断基础表结构（schema.sql）是否已经初始化。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", ("public.bp_data_source",))
+        row = cur.fetchone()
+        return bool(row and row[0] is not None)
+
+
 def run_migrations(
     conn,
     ddl_dir: Path,
@@ -111,9 +121,11 @@ def run_migrations(
     statement_timeout_ms: int = 600_000,
 ) -> dict:
     migrations = discover_migrations(ddl_dir)
+    schema_path = ddl_dir / "schema.sql"
     applied_now: list[str] = []
     baselined: list[str] = []
     skipped: list[str] = []
+    bootstrapped = False
 
     with conn.cursor() as cur:
         cur.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
@@ -128,6 +140,37 @@ def run_migrations(
         effective_baseline = baseline_up_to
         if effective_baseline is None and not existing:
             effective_baseline = detect_existing_baseline(conn)
+
+        # 全新空库且未通过 db 容器 initdb.d 初始化时，自动应用内置 schema.sql
+        if (
+            not existing
+            and not (effective_baseline and effective_baseline > 0)
+            and schema_path.is_file()
+            and not has_base_schema(conn)
+        ):
+            bootstrapped = True
+            if not dry_run:
+                sql = schema_path.read_text(encoding="utf-8")
+                digest = file_sha256(schema_path)
+                started = time.perf_counter()
+                logger.info("检测到全新空库，初始化基础结构: %s", schema_path.name)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT set_config('statement_timeout', %s, true)",
+                        (str(statement_timeout_ms),),
+                    )
+                    cur.execute(sql, prepare=False)
+                    cur.execute(
+                        """
+                        INSERT INTO bp_schema_migration (filename, sha256, note)
+                        VALUES (%s, %s, 'bootstrap')
+                        ON CONFLICT (filename) DO NOTHING
+                        """,
+                        (schema_path.name, digest),
+                    )
+                conn.commit()
+                logger.info("基础结构初始化完成: %s (%.2fs)", schema_path.name, time.perf_counter() - started)
+            existing.add(schema_path.name)
 
         if effective_baseline and effective_baseline > 0:
             for path in migrations:
@@ -190,6 +233,7 @@ def run_migrations(
             pass
 
     return {
+        "bootstrapped": bootstrapped,
         "applied": applied_now,
         "baselined": baselined,
         "skipped": skipped,

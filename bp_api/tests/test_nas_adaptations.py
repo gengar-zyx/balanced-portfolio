@@ -199,6 +199,79 @@ def test_run_migrations_baselines_existing_volume_and_applies_only_new(tmp_path:
     assert executed_sql == ["SELECT 83;"]
 
 
+def test_run_migrations_bootstraps_schema_on_empty_database(tmp_path: Path):
+    (tmp_path / "schema.sql").write_text("CREATE TABLE bp_data_source (code TEXT);", encoding="utf-8")
+    (tmp_path / "51_first.sql").write_text("SELECT 51;", encoding="utf-8")
+    (tmp_path / "dev_ext.sql").write_text("SELECT 999;", encoding="utf-8")
+
+    ledger: dict[str, tuple[str, str]] = {}
+    executed_sql: list[str] = []
+    schema_created = {"done": False}
+
+    class _EmptyDbCur:
+        def __init__(self):
+            self._one = None
+            self._all: list[tuple] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None, **_kwargs):
+            norm = " ".join(sql.split())
+            if norm.startswith("SELECT to_regclass"):
+                target = params[0]
+                if target == "public.bp_data_source" and schema_created["done"]:
+                    self._one = ("bp_data_source",)
+                else:
+                    self._one = (None,)
+            elif norm == "SELECT filename FROM bp_schema_migration":
+                self._all = [(k,) for k in ledger]
+            elif norm.startswith("INSERT INTO bp_schema_migration"):
+                fname, digest = params[0], params[1]
+                note = "bootstrap" if "bootstrap" in norm else "applied"
+                ledger.setdefault(fname, (digest, note))
+            elif norm.startswith("CREATE TABLE bp_data_source"):
+                schema_created["done"] = True
+                executed_sql.append(norm)
+            elif norm.startswith("SELECT 51") or norm.startswith("SELECT 999"):
+                executed_sql.append(norm)
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return self._all
+
+    class _EmptyDbConn:
+        def cursor(self):
+            return _EmptyDbCur()
+
+        def commit(self):
+            pass
+
+    conn = _EmptyDbConn()
+    first = migrator.run_migrations(conn, tmp_path)
+    assert first["bootstrapped"] is True
+    assert first["baselined"] == []
+    assert first["applied"] == ["51_first.sql", "dev_ext.sql"]
+    assert executed_sql == [
+        "CREATE TABLE bp_data_source (code TEXT);",
+        "SELECT 51;",
+        "SELECT 999;",
+    ]
+    assert ledger["schema.sql"][1] == "bootstrap"
+
+    # 第二次启动完全幂等，不重复建表也不重复执行迁移
+    second = migrator.run_migrations(conn, tmp_path)
+    assert second["bootstrapped"] is False
+    assert second["applied"] == []
+    assert second["skipped"] == ["51_first.sql", "dev_ext.sql"]
+    assert len(executed_sql) == 3
+
+
 # ---------------------------------------------------------------------------
 # 3. ETL 守护：cgroup 内存感知 + PG 跨容器锁
 # ---------------------------------------------------------------------------
