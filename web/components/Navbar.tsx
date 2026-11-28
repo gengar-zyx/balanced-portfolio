@@ -51,7 +51,7 @@ export function Navbar() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const pathname = usePathname();
   const {
-    email, isSuperAdmin, canManageAssets, totpEnabled, mustSetup2fa,
+    email, isSuperAdmin, canManageAssets, totpEnabled, mustSetup2fa, singleUserMode,
     login, logout, changePassword, refresh,
   } = useAuth();
 
@@ -68,13 +68,13 @@ export function Navbar() {
     ] : []),
     ...(isSuperAdmin ? [
       { href: "/admin/tasks" as const, label: "后台任务" },
-      { href: "/admin/users" as const, label: "用户管理" },
+      ...(!singleUserMode ? [{ href: "/admin/users" as const, label: "用户管理" }] : []),
     ] : []),
   ];
 
   return (
     <>
-    {email && mustSetup2fa && (
+    {email && mustSetup2fa && !singleUserMode && (
       <Setup2faDialog open onOpenChange={() => {}} onDone={refresh} forced />
     )}
     <header className="sticky top-0 z-50 w-full border-b border-border bg-background/80 backdrop-blur-md">
@@ -154,7 +154,14 @@ export function Navbar() {
           </Button>
 
           {email && <Button variant="ghost" size="icon" asChild><Link href="/settings/agent-access" aria-label="Agent 访问设置" title="Agent 访问"><KeyRound className="h-4 w-4" /></Link></Button>}
-          {email ? (
+          {singleUserMode ? (
+            <span
+              className="hidden sm:inline-flex items-center rounded-md border border-border bg-muted/40 px-2 py-1 text-xs text-muted-foreground"
+              title={`单用户免登录模式（${email ?? "local"}）`}
+            >
+              单用户模式
+            </span>
+          ) : email ? (
             <AccountMenu
               email={email}
               isSuperAdmin={isSuperAdmin}

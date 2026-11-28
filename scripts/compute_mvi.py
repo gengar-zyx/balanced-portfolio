@@ -34,8 +34,10 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, "/opt/balanced-portfolio")
-sys.path.insert(0, "/opt/balanced-portfolio/bp_ingest")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _p in (_ROOT, os.path.join(_ROOT, "bp_ingest"), "/opt/balanced-portfolio", "/opt/balanced-portfolio/bp_ingest"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 sys.stdout.reconfigure(encoding="utf-8")
 
 from bp_api.repositories_valuation import replace_market_valuation_index

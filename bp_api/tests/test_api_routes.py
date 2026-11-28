@@ -31,6 +31,8 @@ def test_admin_user_routes_registered():
 
 def test_admin_tasks_route_registered():
     assert "GET" in _route_methods("/api/admin/tasks")
+    assert "POST" in _route_methods("/api/admin/tasks/notifications/{notification_id}/retry")
+    assert "POST" in _route_methods("/api/admin/tasks/feishu-commands/{command_event_id}/retry")
 
 
 def test_portfolio_meta_route_accepts_full_payload():

@@ -18,10 +18,12 @@ import {
   Eye,
   ListChecks,
   Loader2,
+  MessageSquare,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -59,6 +61,8 @@ import {
   api,
   type AdminEtlDatasetItem,
   type AdminEtlRunItem,
+  type AdminFeishuCommandItem,
+  type AdminFeishuNotificationItem,
   type AdminTaskItem,
   type AdminTasksResponse,
 } from "@/lib/api";
@@ -215,6 +219,54 @@ function EtlStatusBadge({ status }: { status: string }) {
   }
 }
 
+const FEISHU_EVENT_LABELS: Record<string, string> = {
+  rebalance: "调仓提醒",
+  task_failed: "自动更新失败告警",
+  data_audit_alert: "每日数据体检告警",
+};
+
+function FeishuStatusBadge({ status }: { status: string }) {
+  switch (status) {
+    case "sent":
+      return (
+        <Badge variant="outline" className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+          <CheckCircle2 className="size-3" />
+          已发送
+        </Badge>
+      );
+    case "sending":
+      return (
+        <Badge className="gap-1 bg-primary/15 text-primary border-primary/30 hover:bg-primary/20">
+          <Loader2 className="size-3 animate-spin" />
+          发送中
+        </Badge>
+      );
+    case "pending":
+      return (
+        <Badge variant="secondary" className="gap-1">
+          <Clock className="size-3" />
+          待发送
+        </Badge>
+      );
+    case "failed":
+      return (
+        <Badge variant="secondary" className="gap-1 text-amber-700 dark:text-amber-300">
+          <AlertTriangle className="size-3" />
+          重试中
+        </Badge>
+      );
+    case "exhausted":
+      return (
+        <Badge variant="destructive" className="gap-1">
+          <XCircle className="size-3" />
+          已耗尽
+        </Badge>
+      );
+    default:
+      return <Badge variant="outline">{status}</Badge>;
+  }
+}
+
 export function AdminTasksClient() {
   const router = useRouter();
   const { isSuperAdmin, ready } = useAuth();
@@ -226,7 +278,7 @@ export function AdminTasksClient() {
   const loadedRef = useRef(false);
 
   // 页内视图与筛选状态（均在早返回之前声明，严格遵守 Rules of Hooks）
-  const [activeTab, setActiveTab] = useState<"tasks" | "etl">("tasks");
+  const [activeTab, setActiveTab] = useState<"tasks" | "etl" | "feishu">("tasks");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [searchInput, setSearchInput] = useState<string>("");
@@ -243,6 +295,7 @@ export function AdminTasksClient() {
   const [enqueueBusy, setEnqueueBusy] = useState(false);
   const [recomputeBusy, setRecomputeBusy] = useState(false);
   const [replayBusyDataset, setReplayBusyDataset] = useState<string | null>(null);
+  const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [selectedTask, setSelectedTask] = useState<AdminTaskItem | null>(null);
 
   // 搜索防抖，重置分页至第一页
@@ -410,6 +463,34 @@ export function AdminTasksClient() {
     }
   };
 
+  const triggerRetryNotification = async (notificationId: number) => {
+    const key = `notif:${notificationId}`;
+    setRetryingKey(key);
+    try {
+      await api.retryFeishuNotification(notificationId);
+      toast.success(`已重新派发飞书通知 #${notificationId}`);
+      window.setTimeout(() => void load({ silent: true }), 1500);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRetryingKey(null);
+    }
+  };
+
+  const triggerRetryCommand = async (commandEventId: number) => {
+    const key = `cmd:${commandEventId}`;
+    setRetryingKey(key);
+    try {
+      await api.retryFeishuCommand(commandEventId);
+      toast.success(`已重新派发飞书命令回复 #${commandEventId}`);
+      window.setTimeout(() => void load({ silent: true }), 1500);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRetryingKey(null);
+    }
+  };
+
   const copyText = async (value: string, label: string) => {
     try {
       await navigator.clipboard.writeText(value);
@@ -453,6 +534,15 @@ export function AdminTasksClient() {
   const tasks = data?.tasks ?? [];
   const filteredTotal = data?.filtered_total ?? 0;
   const etl = data?.etl;
+  const feishu = data?.feishu;
+  const feishuAttentionCount = feishu?.available
+    ? (feishu.outbox_summary.failed +
+        feishu.outbox_summary.exhausted +
+        feishu.outbox_summary.pending +
+        feishu.command_summary.failed +
+        feishu.command_summary.exhausted +
+        feishu.command_summary.pending)
+    : 0;
   const hasFilters = statusFilter !== "all" || typeFilter !== "all" || debouncedQuery !== "";
   const pageStart = filteredTotal === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + tasks.length, filteredTotal);
@@ -772,8 +862,8 @@ export function AdminTasksClient() {
         </Card>
       )}
 
-      {/* 主体双 Tab：异步任务队列 vs 行情 ETL 波次 */}
-      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as "tasks" | "etl")} className="space-y-4">
+      {/* 主体三 Tab：异步任务队列 vs 行情 ETL 波次 vs 飞书通知与命令队列 */}
+      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as "tasks" | "etl" | "feishu")} className="space-y-4">
         <TabsList>
           <TabsTrigger value="tasks" className="gap-2">
             异步计算与同步任务
@@ -788,6 +878,14 @@ export function AdminTasksClient() {
             {etl?.available && (etl.running_count > 0 || etl.catching_up_count > 0) && (
               <Badge variant="secondary" className="h-5 px-1.5 font-mono text-xs">
                 {etl.running_count > 0 ? `${etl.running_count} 运行` : `${etl.catching_up_count} 追赶`}
+              </Badge>
+            )}
+          </TabsTrigger>
+          <TabsTrigger value="feishu" className="gap-2">
+            飞书通知与命令队列
+            {feishuAttentionCount > 0 && (
+              <Badge variant="destructive" className="h-5 px-1.5 font-mono text-xs">
+                {feishuAttentionCount}
               </Badge>
             )}
           </TabsTrigger>
@@ -1236,6 +1334,210 @@ export function AdminTasksClient() {
                 </CardContent>
               </Card>
             </>
+          )}
+        </TabsContent>
+
+        {/* Tab 3: 飞书通知发件箱与命令队列 */}
+        <TabsContent value="feishu" className="mt-0 space-y-4">
+          {!feishu?.available ? (
+            <EmptyState
+              icon={MessageSquare}
+              title="当前数据库尚未启用飞书通知与命令队列表"
+              description="应用 ddl/33_feishu_notifications_and_commands.sql（或完整 schema.sql）后，可在此监控发件箱与机器人命令回复状态并一键重推。"
+            />
+          ) : (
+            <div className="space-y-4">
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <CardTitle className="flex items-center gap-2 text-base">
+                        <Send className="size-4 text-primary" />
+                        飞书通知发件箱（bp_notification_outbox）
+                      </CardTitle>
+                      <CardDescription>
+                        调仓提醒与自动更新失败告警的持久化发件箱；失败或已耗尽的记录支持手动重推。
+                      </CardDescription>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <Badge variant="outline">已发送 {feishu.outbox_summary.sent}</Badge>
+                      <Badge variant="secondary">待发 {feishu.outbox_summary.pending + feishu.outbox_summary.sending}</Badge>
+                      <Badge variant={feishu.outbox_summary.failed + feishu.outbox_summary.exhausted > 0 ? "destructive" : "outline"}>
+                        失败/耗尽 {feishu.outbox_summary.failed + feishu.outbox_summary.exhausted}
+                      </Badge>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="overflow-x-auto pt-0 sm:pt-0">
+                  {feishu.notifications.length === 0 ? (
+                    <EmptyState compact icon={Send} title="暂无飞书通知记录" description="组合自动日更触发调仓或失败告警时将在此展示。" />
+                  ) : (
+                    <Table className="min-w-[960px]">
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="whitespace-nowrap">ID</TableHead>
+                          <TableHead className="whitespace-nowrap">状态</TableHead>
+                          <TableHead className="whitespace-nowrap">事件类型</TableHead>
+                          <TableHead className="min-w-[160px]">关联组合</TableHead>
+                          <TableHead className="whitespace-nowrap">交易日</TableHead>
+                          <TableHead className="whitespace-nowrap">尝试次数</TableHead>
+                          <TableHead className="min-w-[220px]">最近错误</TableHead>
+                          <TableHead className="whitespace-nowrap">时间</TableHead>
+                          <TableHead className="text-right whitespace-nowrap">操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {feishu.notifications.map((item: AdminFeishuNotificationItem) => {
+                          const key = `notif:${item.notification_id}`;
+                          const canRetry = item.status !== "sent";
+                          return (
+                            <TableRow key={item.notification_id}>
+                              <TableCell className="font-mono text-xs">#{item.notification_id}</TableCell>
+                              <TableCell className="whitespace-nowrap">
+                                <FeishuStatusBadge status={item.status} />
+                              </TableCell>
+                              <TableCell className="whitespace-nowrap text-sm">
+                                {FEISHU_EVENT_LABELS[item.event_type] ?? item.event_type}
+                              </TableCell>
+                              <TableCell>
+                                {item.portfolio_id != null ? (
+                                  <Link
+                                    href={`/dashboard?id=${item.portfolio_id}`}
+                                    className="font-medium underline-offset-4 hover:underline"
+                                  >
+                                    {item.portfolio_name || `组合 #${item.portfolio_id}`}
+                                  </Link>
+                                ) : (
+                                  "—"
+                                )}
+                              </TableCell>
+                              <TableCell className="font-mono text-xs">{item.trade_date ?? "—"}</TableCell>
+                              <TableCell className="font-mono text-xs">{item.attempts}</TableCell>
+                              <TableCell className="max-w-[300px] truncate text-xs text-destructive" title={item.last_error || undefined}>
+                                {item.last_error || "—"}
+                              </TableCell>
+                              <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">
+                                {formatDateTime(item.sent_at || item.created_at)}
+                              </TableCell>
+                              <TableCell className="text-right whitespace-nowrap">
+                                {canRetry ? (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 text-xs"
+                                    disabled={retryingKey === key}
+                                    onClick={() => void triggerRetryNotification(item.notification_id)}
+                                  >
+                                    {retryingKey === key ? (
+                                      <Loader2 className="mr-1 size-3 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="mr-1 size-3" />
+                                    )}
+                                    重推
+                                  </Button>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <CardTitle className="flex items-center gap-2 text-base">
+                        <MessageSquare className="size-4 text-primary" />
+                        飞书机器人命令队列（bp_feishu_command_event）
+                      </CardTitle>
+                      <CardDescription>
+                        展示 `/position` 与 `/valuation` 入站指令的异步回复状态；回复失败可一键重试。
+                      </CardDescription>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <Badge variant="outline">已回复 {feishu.command_summary.sent}</Badge>
+                      <Badge variant="secondary">待处理 {feishu.command_summary.pending + feishu.command_summary.sending}</Badge>
+                      <Badge variant={feishu.command_summary.failed + feishu.command_summary.exhausted > 0 ? "destructive" : "outline"}>
+                        失败/耗尽 {feishu.command_summary.failed + feishu.command_summary.exhausted}
+                      </Badge>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="overflow-x-auto pt-0 sm:pt-0">
+                  {feishu.commands.length === 0 ? (
+                    <EmptyState compact icon={MessageSquare} title="暂无飞书命令记录" description="在群聊或私聊触发 /position、/valuation 时将在此展示。" />
+                  ) : (
+                    <Table className="min-w-[920px]">
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="whitespace-nowrap">ID</TableHead>
+                          <TableHead className="whitespace-nowrap">状态</TableHead>
+                          <TableHead className="whitespace-nowrap">命令</TableHead>
+                          <TableHead className="min-w-[140px]">参数</TableHead>
+                          <TableHead className="whitespace-nowrap">会话</TableHead>
+                          <TableHead className="whitespace-nowrap">尝试次数</TableHead>
+                          <TableHead className="min-w-[220px]">最近错误</TableHead>
+                          <TableHead className="whitespace-nowrap">时间</TableHead>
+                          <TableHead className="text-right whitespace-nowrap">操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {feishu.commands.map((item: AdminFeishuCommandItem) => {
+                          const key = `cmd:${item.command_event_id}`;
+                          const canRetry = item.status !== "sent";
+                          return (
+                            <TableRow key={item.command_event_id}>
+                              <TableCell className="font-mono text-xs">#{item.command_event_id}</TableCell>
+                              <TableCell className="whitespace-nowrap">
+                                <FeishuStatusBadge status={item.status} />
+                              </TableCell>
+                              <TableCell className="font-mono text-xs font-medium">/{item.command}</TableCell>
+                              <TableCell className="max-w-[200px] truncate text-xs">{item.argument || "（默认）"}</TableCell>
+                              <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                                {item.chat_type === "group" ? "群聊" : item.chat_type === "p2p" ? "私聊" : item.chat_type}
+                              </TableCell>
+                              <TableCell className="font-mono text-xs">{item.attempts}</TableCell>
+                              <TableCell className="max-w-[300px] truncate text-xs text-destructive" title={item.last_error || undefined}>
+                                {item.last_error || "—"}
+                              </TableCell>
+                              <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">
+                                {formatDateTime(item.replied_at || item.created_at)}
+                              </TableCell>
+                              <TableCell className="text-right whitespace-nowrap">
+                                {canRetry ? (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 text-xs"
+                                    disabled={retryingKey === key}
+                                    onClick={() => void triggerRetryCommand(item.command_event_id)}
+                                  >
+                                    {retryingKey === key ? (
+                                      <Loader2 className="mr-1 size-3 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="mr-1 size-3" />
+                                    )}
+                                    重试回复
+                                  </Button>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
           )}
         </TabsContent>
       </Tabs>

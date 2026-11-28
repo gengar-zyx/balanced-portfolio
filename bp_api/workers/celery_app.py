@@ -37,6 +37,52 @@ def _harden_http_on_worker_start(**_kwargs) -> None:
         logger.warning("Celery worker HTTP 硬化失败(忽略): %s", exc)
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+_BEAT_SCHEDULE: dict[str, dict] = {
+    "enqueue-ready-every-20m": {
+        "task": "bp_api.enqueue_ready",
+        "schedule": 1200.0,
+    },
+    "dispatch-notifications-every-minute": {
+        "task": "bp_api.dispatch_notifications",
+        "schedule": 60.0,
+    },
+    "dispatch-feishu-commands-every-minute": {
+        "task": "bp_api.dispatch_feishu_commands",
+        "schedule": 60.0,
+    },
+    # 每日刷新 A股交易日历(官方段升级 + 未来外推); 交易所公布次年安排后自动 estimated→official。
+    "refresh-calendar-weekly": {
+        "task": "bp_api.refresh_calendar",
+        "schedule": 604800.0,
+    },
+    # 每日 05:30 北京(NYSE 收盘后 yfinance 已更新)兜底重算 crypto 相关性;
+    # ingest 钩子为主触发, 此为调度器缺失时的兜底。
+    "crypto-sync-daily": {
+        "task": "bp_api.refresh_crypto",
+        "schedule": crontab(minute=30, hour=5),  # 05:30 Asia/Shanghai (app timezone)
+    },
+}
+
+if _env_flag("BP_ENABLE_DAILY_AUDIT_SCHEDULE", False):
+    _BEAT_SCHEDULE["daily-data-audit"] = {
+        "task": "bp_api.daily_data_audit",
+        "schedule": crontab(minute=30, hour=9, day_of_week="1-5"),  # 工作日 09:30 Asia/Shanghai
+    }
+
+if _env_flag("BP_ENABLE_MVI_SCHEDULE", False):
+    _BEAT_SCHEDULE["compute-mvi-daily"] = {
+        "task": "bp_api.compute_mvi",
+        "schedule": crontab(minute=10, hour=22, day_of_week="1-5"),  # 工作日 22:10 Asia/Shanghai
+    }
+
+
 celery_app.conf.update(
     enable_utc=True,
     timezone="Asia/Shanghai",
@@ -47,29 +93,5 @@ celery_app.conf.update(
     result_expires=86400,
     # 每 20 分钟巡检: 刷新资产状态 + 排队就绪组合的 T-1 自动更新。
     # 解耦于 bp_ingest 的 6h 调度, 清洗表追赶后能尽快排队。
-    beat_schedule={
-        "enqueue-ready-every-20m": {
-            "task": "bp_api.enqueue_ready",
-            "schedule": 1200.0,
-        },
-        "dispatch-notifications-every-minute": {
-            "task": "bp_api.dispatch_notifications",
-            "schedule": 60.0,
-        },
-        "dispatch-feishu-commands-every-minute": {
-            "task": "bp_api.dispatch_feishu_commands",
-            "schedule": 60.0,
-        },
-        # 每日刷新 A股交易日历(官方段升级 + 未来外推); 交易所公布次年安排后自动 estimated→official。
-        "refresh-calendar-weekly": {
-            "task": "bp_api.refresh_calendar",
-            "schedule": 604800.0,
-        },
-        # 每日 05:30 北京(NYSE 收盘后 yfinance 已更新)兜底重算 crypto 相关性;
-        # ingest 钩子为主触发, 此为调度器缺失时的兜底。
-        "crypto-sync-daily": {
-            "task": "bp_api.refresh_crypto",
-            "schedule": crontab(minute=30, hour=5),  # 05:30 Asia/Shanghai (app timezone)
-        },
-    },
+    beat_schedule=_BEAT_SCHEDULE,
 )

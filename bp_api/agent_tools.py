@@ -29,6 +29,18 @@ class UpdatePortfolioIn(RestUpdatePortfolioIn):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
 
+class CoverageAssetIn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    symbol: str = Field(min_length=1, max_length=64)
+    source: str = Field(min_length=1, max_length=64)
+
+
+ValuationWindow = Literal['1y', '3y', '5y', '10y', 'all']
+ValuationMetric = Literal[
+    'pe_ttm', 'pe_static', 'pb', 'dividend_yield_ttm', 'dividend_yield_lyr', 'erp'
+]
+
+
 class OtcPriceIn(RestOtcPriceIn):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     t_step_per_year: int = Field(default=252, ge=1, le=366)
@@ -205,9 +217,13 @@ def get_capabilities() -> dict:
             'units': {'rates': 'decimal: 0.02 = 2%', 'barrier_pct': 'percent: 103 = 103%',
                       'dates': 'YYYY-MM-DD', 'asset_key': 'symbol@source'},
             'limits': {'max_page_size': 500, 'active_compute_per_user': 2, 'idempotency_hours': 24},
-            'security_discovery': {'tool': 'search_securities', 'coverage': 'exchange_listed_etfs',
-                                   'purpose': 'Look up actual ETF codes beyond the backtest asset pool; ambiguous names require confirmation.'},
-            'workflow': 'list_assets → create_portfolio → get_task → get_backtest_result; get_target_allocation → compare with external actual holdings; price_otc → get_task → get_task_result'}
+            'security_discovery': {'tool': 'search_securities', 'coverage': 'local_master_with_sina_fallback',
+                                   'universes': ['etf', 'fund', 'stock', 'all'],
+                                   'purpose': 'Look up actual ETF/fund/stock codes beyond the backtest asset pool; ambiguous names require confirmation.'},
+            'valuation': {'windows': ['1y', '3y', '5y', '10y', 'all'],
+                          'metrics': ['pe_ttm', 'pe_static', 'pb', 'dividend_yield_ttm', 'dividend_yield_lyr', 'erp']},
+            'baskets': {'methods': ['risk_parity', 'equal_weight', 'risk_budget', 'max_sharpe']},
+            'workflow': 'get_data_freshness → list_assets → preview_portfolio_coverage → create_portfolio → get_task → get_backtest_result; list_index_valuations → get_index_valuation_detail; list_baskets → get_basket; get_target_allocation → compare with external actual holdings; price_otc → get_task → get_task_result'}
 
 
 @tool('read')
@@ -229,8 +245,10 @@ def list_assets(keyword: str = '', category: str | None = None, limit: Limit = 1
 
 @tool('read')
 def search_securities(keyword: Annotated[str, Field(min_length=1, max_length=100)],
+                      universe: Literal['etf', 'fund', 'stock', 'all'] = 'etf',
                       limit: Limit = 100, offset: Offset = 0) -> dict:
-    """Find actual exchange-listed ETF symbols by code or name, including ETFs outside the backtest pool.
+    """Find actual security symbols by code, name, or tracked index code beyond the backtest pool.
+    Prefers local master tables (with coverage dates and tracked index links) and falls back to Sina ETF directory.
     Returns exchange, vendor_symbol, name, match_type, ambiguity and directory retrieval time.
     Use for holdings identification; never substitute index symbols or choose among ambiguous names.
     Does not establish backtest availability, historical names, prices or index-to-ETF equivalence.
@@ -239,9 +257,177 @@ def search_securities(keyword: Annotated[str, Field(min_length=1, max_length=100
     if not securities.normalize(keyword):
         raise ToolError('INVALID_ARGUMENT', '证券名称或代码不能为空')
     try:
-        return securities.search(keyword, limit, offset)
+        return securities.search(keyword, limit, offset, universe=universe)
     except securities.DirectoryUnavailable:
         raise ToolError('UPSTREAM_UNAVAILABLE', '证券目录暂不可用，请稍后重试', retryable=True) from None
+
+
+@tool('read')
+def get_data_freshness() -> dict:
+    """Check global market data freshness across all 8 datasets (stocks, ETFs, funds, CFFEX, index quotes, valuation, MVI)."""
+    from . import freshness
+    with db.get_conn() as conn:
+        payload = freshness.load_payload_cached(conn)
+    return {'datasets': payload.get('data', []), 'meta': payload.get('meta', {})}
+
+
+@tool('read')
+def preview_portfolio_coverage(assets: Annotated[list[CoverageAssetIn], Field(min_length=1, max_length=100)],
+                               start_date: date,
+                               lookback_days: Annotated[int, Field(ge=2, le=2000)] = 156) -> dict:
+    """Preflight cleaned-price coverage for candidate assets before creating or updating a portfolio."""
+    from .settings import load_settings
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for a in assets:
+        t = (a.symbol, a.source)
+        if t not in seen:
+            seen.add(t)
+            pairs.append(t)
+    with db.get_conn() as conn:
+        rows = repo.preview_coverage(conn, pairs, start_date, lookback_days, load_settings())
+    return {'assets': rows, 'start_date': start_date, 'lookback_days': lookback_days}
+
+
+@tool('read')
+def get_valuation_overview(window: ValuationWindow = '5y') -> dict:
+    """Read market-wide valuation overview, broad index proxies, and latest MVI (Market Valuation Index) temperature."""
+    from . import repositories_valuation as rv
+    from .valuation import _BROAD_PROXY_CODES
+    with db.get_conn() as conn:
+        sectors = rv.get_market_overview(conn, date.today())
+        proxies = rv.get_broad_proxies(conn, _BROAD_PROXY_CODES, window)
+        try:
+            mvi = rv.get_market_valuation_index(conn)
+            mvi_latest = mvi.get('latest') if isinstance(mvi, dict) else None
+        except Exception:  # noqa: BLE001
+            mvi_latest = None
+    return {'window': window, 'sectors': sectors, 'broad_proxies': proxies, 'mvi_latest': mvi_latest}
+
+
+@tool('read')
+def list_index_valuations(query: str | None = None,
+                          index_type: str | None = None,
+                          industry: str | None = None,
+                          window: ValuationWindow = '5y',
+                          metric: ValuationMetric = 'pe_ttm',
+                          with_etf: bool = False,
+                          with_val: bool = True,
+                          limit: Limit = 100, offset: Offset = 0) -> dict:
+    """Search and filter tracked indices with PE/PB/dividend/ERP valuation percentiles."""
+    from . import repositories_valuation as rv
+    with db.get_conn() as conn:
+        rows, total = rv.get_index_list(
+            conn,
+            query=query,
+            index_type=index_type,
+            industry=industry,
+            window=window,
+            metric=metric,
+            only_with_etf=with_etf,
+            only_with_valuation=with_val,
+            limit=limit,
+            offset=offset,
+        )
+    return {'items': rows, 'total': total,
+            'next_offset': offset + limit if offset + limit < total else None,
+            'window': window, 'metric': metric}
+
+
+@tool('read')
+def get_index_valuation_detail(code: Annotated[str, Field(min_length=1, max_length=32)],
+                               section: Literal['summary', 'constituents', 'tracker_funds', 'history'] = 'summary',
+                               metric: ValuationMetric = 'pe_ttm',
+                               window: ValuationWindow = '5y',
+                               limit: Limit = 100, offset: Offset = 0) -> dict:
+    """Read an index's valuation summary, constituents, tracker ETFs/funds, or historical valuation series."""
+    from . import repositories_valuation as rv
+    norm_code = code.strip()
+    if not norm_code:
+        raise ToolError('INVALID_ARGUMENT', '指数代码不能为空')
+    with db.get_conn() as conn:
+        detail = rv.get_index_detail(conn, norm_code)
+        if detail is None:
+            raise ToolError('NOT_FOUND', f'未找到指数: {norm_code}')
+        if section == 'summary':
+            risk = rv.get_index_risk_stats(conn, norm_code)
+            return {'index': detail, 'risk': risk}
+        if section == 'constituents':
+            rows = rv.get_index_constituents(conn, norm_code)
+            return {'index_code': norm_code, 'name': detail.get('name'), **page(rows, limit, offset)}
+        if section == 'tracker_funds':
+            rows = rv.get_index_tracker_funds(conn, norm_code)
+            meta = rv.get_index_tracker_funds_meta(conn, norm_code)
+            return {'index_code': norm_code, 'name': detail.get('name'), 'meta': meta, **page(rows, limit, offset)}
+        series = rv.get_index_history(conn, norm_code, metric, window)
+        return {'index_code': norm_code, 'name': detail.get('name'),
+                'metric': metric, 'window': window, **page(series, limit, offset)}
+
+
+def _visible_basket(conn, basket_id: int) -> dict:
+    uid = identity.get().user_id
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT basket_id, owner_user_id, name, description, method, assets, params,
+                      latest_result, is_demo, display_order, created_at, updated_at
+               FROM bp_basket WHERE basket_id = %s""",
+            (basket_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise ToolError('NOT_FOUND', '篮子组合不存在或无权限')
+        item = dict(zip([d.name for d in cur.description], row))
+    if not item.get('is_demo') and item.get('owner_user_id') != uid:
+        raise ToolError('NOT_FOUND', '篮子组合不存在或无权限')
+    return item
+
+
+@tool('read')
+def list_baskets(scope: Literal['all', 'demo', 'mine'] = 'all',
+                 limit: Limit = 100, offset: Offset = 0) -> dict:
+    """List your saved one-basket portfolios and public demo baskets. Administrator access is not inherited."""
+    uid = identity.get().user_id
+    cols = (
+        "basket_id, owner_user_id, name, description, method, assets, params,"
+        " latest_result - 'nav' AS latest_result, is_demo, display_order, created_at, updated_at"
+    )
+    with db.get_conn() as conn, conn.cursor() as cur:
+        if scope == 'demo':
+            cur.execute(f"SELECT {cols} FROM bp_basket WHERE is_demo = TRUE ORDER BY display_order ASC NULLS LAST, basket_id ASC")
+        elif scope == 'mine':
+            cur.execute(
+                f"SELECT {cols} FROM bp_basket WHERE owner_user_id = %s AND is_demo = FALSE ORDER BY updated_at DESC, basket_id DESC",
+                (uid,),
+            )
+        else:
+            cur.execute(
+                f"SELECT {cols} FROM bp_basket WHERE is_demo = TRUE OR owner_user_id = %s"
+                " ORDER BY is_demo DESC, CASE WHEN is_demo THEN display_order END ASC NULLS LAST, updated_at DESC",
+                (uid,),
+            )
+        names = [d.name for d in cur.description]
+        rows = [dict(zip(names, r)) for r in cur.fetchall()]
+    return page(rows, limit, offset)
+
+
+@tool('read')
+def get_basket(basket_id: ObjectId,
+               section: Literal['summary', 'nav', 'rebalances'] = 'summary',
+               start_date: date | None = None, end_date: date | None = None,
+               limit: Limit = 100, offset: Offset = 0) -> dict:
+    """Read a visible one-basket portfolio configuration and its saved latest result (summary, nav, or rebalances)."""
+    check_dates(start_date, end_date)
+    with db.get_conn() as conn:
+        item = _visible_basket(conn, basket_id)
+    latest = item.get('latest_result') if isinstance(item.get('latest_result'), dict) else {}
+    meta = {k: v for k, v in item.items() if k != 'latest_result'}
+    if section == 'summary':
+        summary = {k: v for k, v in latest.items() if k not in ('nav', 'rebalances')}
+        return {'basket': meta, 'latest_summary': summary}
+    rows = latest.get(section) if isinstance(latest.get(section), list) else []
+    if rows and all(isinstance(r, dict) and 'trade_date' in r for r in rows):
+        return {'basket': meta, section: dated_page(rows, start_date, end_date, limit, offset)}
+    return {'basket': meta, section: page(rows, limit, offset)}
 
 
 @tool('read')

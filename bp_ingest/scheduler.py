@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -148,6 +149,13 @@ def start(app: AppConfig) -> None:
     scheduler.add_job(market_valuation_job, "cron", hour="21", minute="20", id="market-valuation")
     scheduler.add_job(csindex_value_job, "cron", hour="21", minute="40", id="csindex-value")
 
+    skip_celery_duplicates = os.getenv("BP_INGEST_SKIP_CELERY_DUPLICATES", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
     scheduler.add_job(
         job,
         "interval",
@@ -156,14 +164,15 @@ def start(app: AppConfig) -> None:
         max_instances=1,
         coalesce=True,
     )
-    scheduler.add_job(
-        enqueue_ready_job,
-        "interval",
-        minutes=20,
-        id="bp_enqueue_ready",
-        max_instances=1,
-        coalesce=True,
-    )
+    if not skip_celery_duplicates:
+        scheduler.add_job(
+            enqueue_ready_job,
+            "interval",
+            minutes=20,
+            id="bp_enqueue_ready",
+            max_instances=1,
+            coalesce=True,
+        )
     scheduler.add_job(
         cffex_job,
         "interval",
@@ -172,16 +181,17 @@ def start(app: AppConfig) -> None:
         max_instances=1,
         coalesce=True,
     )
-    scheduler.add_job(
-        crypto_sync_job,
-        "cron",
-        hour=5,
-        minute=30,
-        timezone="Asia/Shanghai",
-        id="bp_crypto_sync",
-        max_instances=1,
-        coalesce=True,
-    )
+    if not skip_celery_duplicates:
+        scheduler.add_job(
+            crypto_sync_job,
+            "cron",
+            hour=5,
+            minute=30,
+            timezone="Asia/Shanghai",
+            id="bp_crypto_sync",
+            max_instances=1,
+            coalesce=True,
+        )
     scheduler.add_job(
         crypto_job,
         "interval",
@@ -191,8 +201,13 @@ def start(app: AppConfig) -> None:
         coalesce=True,
     )
     logger.info(
-        "调度器启动: 每 %d 小时增量更新 + 每 20 分钟巡检排队 + 每 %d 小时 CFFEX 增量 + 每 %d 小时 crypto 增量 + 每日 05:30 北京 crypto 兜底重算",
-        app.schedule_hours, app.cffex_sync_hours, app.crypto_sync_hours,
+        "调度器启动: 每 %d 小时增量更新 + 每 %d 小时 CFFEX 增量 + 每 %d 小时 crypto 增量%s",
+        app.schedule_hours,
+        app.cffex_sync_hours,
+        app.crypto_sync_hours,
+        "（20m 巡检与 05:30 crypto 兜底由 Celery beat 负责）"
+        if skip_celery_duplicates
+        else " + 每 20 分钟巡检排队 + 每日 05:30 北京 crypto 兜底重算",
     )
     # 关键顺序: 先 start 再跑首轮。
     # 首轮全量增量会遍历数百个标的(每个 3~5s, 可达数十分钟)，若在 start 前同步执行，

@@ -14,6 +14,7 @@ from typing import Deque, Dict
 from fastapi import HTTPException
 
 DEFAULT_RPM = 60
+DEFAULT_MCP_RPM = 120
 WINDOW_SECONDS = 60.0
 
 _lock = threading.Lock()
@@ -28,22 +29,30 @@ def limit_per_minute() -> int:
     return value if value > 0 else DEFAULT_RPM
 
 
-def check(token_id: str) -> None:
-    rpm = limit_per_minute()
+def mcp_limit_per_minute() -> int:
+    try:
+        value = int(os.environ.get("BP_MCP_RATE_LIMIT_RPM", str(DEFAULT_MCP_RPM)))
+    except ValueError:
+        return DEFAULT_MCP_RPM
+    return value if value > 0 else DEFAULT_MCP_RPM
+
+
+def check(token_id: str, *, rpm: int | None = None) -> None:
+    effective_rpm = rpm if (rpm is not None and rpm > 0) else limit_per_minute()
     key = str(token_id)
     now = time.monotonic()
     with _lock:
         q = _hits.setdefault(key, deque())
         while q and now - q[0] > WINDOW_SECONDS:
             q.popleft()
-        if len(q) >= rpm:
+        if len(q) >= effective_rpm:
             retry_after = max(1, int(WINDOW_SECONDS - (now - q[0])) + 1)
             raise HTTPException(
                 429,
                 detail={
                     "code": "rate_limited",
-                    "message": "超过每分钟 %d 次的调用上限" % rpm,
-                    "limit_per_minute": rpm,
+                    "message": "超过每分钟 %d 次的调用上限" % effective_rpm,
+                    "limit_per_minute": effective_rpm,
                     "retry_after": retry_after,
                 },
                 headers={"Retry-After": str(retry_after)},

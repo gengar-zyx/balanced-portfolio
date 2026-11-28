@@ -99,3 +99,63 @@ def test_mcp_schema_validation_scope_and_text_results(catalog):
             t.identity.reset(denied)
     finally:
         t.identity.reset(token)
+
+
+def test_local_master_takes_priority_and_matches_tracked_index(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import date, datetime, timezone
+    from bp_api import db
+
+    class _Cur:
+        def __init__(self):
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params=None):
+            q = " ".join(sql.split())
+            if q.startswith("SELECT to_regclass"):
+                self._rows = [(params[0],)]
+            elif "FROM bp_asset_coverage" in q:
+                self._rows = [("etf", "510300", date(2015, 1, 5), date(2026, 11, 27))]
+            elif "FROM bp_index_tracker_fund" in q:
+                self._rows = [("510300", "000300", 350000000000.0)]
+            elif "FROM bp_etf_master" in q:
+                self._rows = [
+                    ("510300", "沪深300ETF华泰柏瑞", "SH", "etf", datetime(2026, 11, 27, 8, 0, tzinfo=timezone.utc)),
+                ]
+            else:
+                self._rows = []
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    @contextmanager
+    def fake_get_conn():
+        yield _Conn()
+
+    monkeypatch.setattr(db, "_pool", object())
+    monkeypatch.setattr(db, "get_conn", fake_get_conn)
+    monkeypatch.setattr(s, "directory", lambda: (_ for _ in ()).throw(AssertionError("should not call Sina")))
+
+    res = s.search("000300", 10, 0)
+    assert res["provider"] == "local_master"
+    assert res["total"] == 1
+    item = res["items"][0]
+    assert item["symbol"] == "510300"
+    assert item["match_type"] == "tracks_index"
+    assert item["data_start"] == "2015-01-05"
+    assert item["data_end"] == "2026-11-27"
+    assert item["tracked_indices"] == [{"index_code": "000300", "aum": 350000000000.0}]
+    assert "asset_key" not in item and "price" not in item

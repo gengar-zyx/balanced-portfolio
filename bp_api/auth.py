@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
+import secrets
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -99,6 +101,24 @@ def is_super_admin(email: str) -> bool:
     return email == settings.admin_email
 
 
+def is_single_user_mode() -> bool:
+    """个人 NAS 单用户免登录模式（BP_SINGLE_USER_MODE=true）。"""
+    raw = os.getenv("BP_SINGLE_USER_MODE")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(getattr(settings, "single_user_mode", False))
+
+
+def _single_user_context() -> UserContext:
+    try:
+        user = get_user_by_email(settings.admin_email)
+        if user is not None:
+            return UserContext(user.user_id, user.email, "admin", True, True)
+    except Exception:  # noqa: BLE001 - 单测或连接池未初始化时降级返回默认超管上下文
+        pass
+    return UserContext(None, settings.admin_email, "admin", True, True)
+
+
 def _has_bp_user(conn) -> bool:
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('public.bp_user')")
@@ -169,14 +189,18 @@ def ensure_admin() -> None:
             )
             if password_hash is None:
                 if not settings.admin_initial_password:
-                    raise RuntimeError(
-                        "管理员账号尚未创建，必须设置 BP_ADMIN_INITIAL_PASSWORD"
-                    )
-                if len(settings.admin_initial_password) < 12:
-                    raise RuntimeError(
-                        "BP_ADMIN_INITIAL_PASSWORD 至少需要 12 个字符"
-                    )
-                password_hash = hash_password(settings.admin_initial_password)
+                    if is_single_user_mode():
+                        password_hash = hash_password(secrets.token_urlsafe(24))
+                    else:
+                        raise RuntimeError(
+                            "管理员账号尚未创建，必须设置 BP_ADMIN_INITIAL_PASSWORD"
+                        )
+                else:
+                    if len(settings.admin_initial_password) < 12:
+                        raise RuntimeError(
+                            "BP_ADMIN_INITIAL_PASSWORD 至少需要 12 个字符"
+                        )
+                    password_hash = hash_password(settings.admin_initial_password)
 
             if legacy_row is None:
                 cur.execute(
@@ -435,13 +459,30 @@ def _email_from_auth_header(authorization: str) -> str:
 
 def optional_user(authorization: str = Header(default="")) -> Optional[UserContext]:
     if not authorization:
-        return None
-    email = _email_from_auth_header(authorization).strip().lower()
-    return get_user_by_email(email)
+        return _single_user_context() if is_single_user_mode() else None
+    try:
+        email = _email_from_auth_header(authorization).strip().lower()
+        user = get_user_by_email(email)
+        if user is not None:
+            return user
+    except HTTPException:
+        if not is_single_user_mode():
+            raise
+    return _single_user_context() if is_single_user_mode() else None
 
 
 def require_user(authorization: str = Header(default="")) -> UserContext:
-    """校验 Bearer token; 白名单用户均可通过。失败抛 401。"""
+    """校验 Bearer token; 白名单用户均可通过。单用户免登录模式直接返回超管上下文。"""
+    if is_single_user_mode():
+        if authorization:
+            try:
+                email = _email_from_auth_header(authorization).strip().lower()
+                user = get_user_by_email(email)
+                if user is not None:
+                    return user
+            except HTTPException:
+                pass
+        return _single_user_context()
     email = _email_from_auth_header(authorization).strip().lower()
     user = get_user_by_email(email)
     if not user:
@@ -540,7 +581,8 @@ def require_api_token(scope: str | None = None) -> Callable[..., dict]:
 def auth_profile(user: UserContext | str) -> dict:
     if isinstance(user, str):
         user = get_user_by_email(user) or UserContext(None, user, "user", False)
-    has_2fa = totp_enabled(user.email)
+    single_user = is_single_user_mode()
+    has_2fa = False if single_user else totp_enabled(user.email)
     return {
         "user_id": user.user_id,
         "email": user.email,
@@ -552,8 +594,9 @@ def auth_profile(user: UserContext | str) -> dict:
         # 资产编辑权(可进 /admin/assets 增/改/测/拉增量, 不可删/停用)
         "can_manage_assets": bool(user.is_admin or user.can_manage_assets),
         "totp_enabled": has_2fa,
-        # 管理员尚未绑定 TOTP 时, 前端强制其先绑定
-        "must_setup_2fa": user.is_admin and not has_2fa,
+        # 管理员尚未绑定 TOTP 时, 前端强制其先绑定; 单用户免登录模式关闭此强制弹窗
+        "must_setup_2fa": (not single_user) and user.is_admin and not has_2fa,
+        "single_user_mode": single_user,
     }
 
 

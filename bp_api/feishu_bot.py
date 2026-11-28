@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 
 from . import db
 from .feishu_commands import IncomingCommand, ingest_command, load_command_config
@@ -47,6 +48,13 @@ def main() -> int:
     command_config = load_command_config()
     feishu = load_feishu_config()
     if not command_config.enabled:
+        if os.getenv("BP_FEISHU_IDLE_WHEN_DISABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+            logger.info("飞书命令未启用，feishu-bot 进入低开销待机（开启后重启容器即可生效）")
+            try:
+                while True:
+                    time.sleep(3600)
+            except (KeyboardInterrupt, SystemExit):
+                return 0
         logger.info("飞书命令未启用，feishu-bot 退出")
         return 0
 

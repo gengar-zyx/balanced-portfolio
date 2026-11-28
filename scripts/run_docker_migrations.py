@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Docker / NAS 自动幂等 SQL 迁移器（带 bp_schema_migration 账本表）。
+
+行为说明：
+1. 获取 PostgreSQL 咨询锁，避免多容器并发执行迁移。
+2. 创建/检查 `bp_schema_migration` 账本表。
+3. 若账本为空但库中已存在历史表（说明是从旧版 `init-docker.sh` 升级过来的既有 NAS 数据卷），
+   按哨兵表自动登记既有基线迁移（绝不重复执行历史非幂等 DDL）。
+4. 仅按数值序依次执行尚未登记的增量迁移（`>= 51` 的 `[0-9]*_*.sql` 及 `dev_*.sql`）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import logging
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Iterable
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from bp_ingest.config import load_config  # noqa: E402
+from bp_ingest.db import connect  # noqa: E402
+
+logger = logging.getLogger("run_docker_migrations")
+
+MIGRATION_LOCK_KEY = 704_202_611
+NUMERIC_MIGRATION_RE = re.compile(r"^(\d+)_.+\.sql$")
+MIN_INCREMENTAL_NUM = 51
+
+# 旧版无账本表数据卷的自动基线探测（从高到低匹配，命中即认为 <= N 已应用）。
+BASELINE_SENTINELS: tuple[tuple[int, str], ...] = (
+    (82, "public.bp_data_audit_daily"),
+    (79, "public.bp_data_freshness"),
+    (75, "public.bp_etl_run"),
+    (73, "public.bp_etf_quote_daily"),
+    (71, "public.bp_stock_quote_daily"),
+    (70, "public.bp_basket"),
+    (67, "public.bp_market_valuation_index"),
+    (52, "public.bp_index_master"),
+)
+
+
+def discover_migrations(ddl_dir: Path, *, min_num: int = MIN_INCREMENTAL_NUM) -> list[Path]:
+    """按严格数值序发现 >= min_num 的增量迁移与 dev_*.sql。"""
+    numeric: list[tuple[int, str, Path]] = []
+    dev_files: list[Path] = []
+    if not ddl_dir.is_dir():
+        return []
+    for path in ddl_dir.iterdir():
+        if not path.is_file() or path.suffix != ".sql":
+            continue
+        m = NUMERIC_MIGRATION_RE.match(path.name)
+        if m:
+            num = int(m.group(1))
+            if num >= min_num:
+                numeric.append((num, path.name, path))
+        elif path.name.startswith("dev_"):
+            dev_files.append(path)
+    numeric.sort(key=lambda item: (item[0], item[1]))
+    dev_files.sort(key=lambda item: item.name)
+    return [item[2] for item in numeric] + dev_files
+
+
+def migration_number(filename: str) -> int | None:
+    m = NUMERIC_MIGRATION_RE.match(filename)
+    return int(m.group(1)) if m else None
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def ensure_ledger_table(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bp_schema_migration (
+                filename   TEXT PRIMARY KEY,
+                sha256     TEXT NOT NULL,
+                note       TEXT NOT NULL DEFAULT 'applied',
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+
+
+def detect_existing_baseline(conn) -> int:
+    """在账本为空时，根据库内已存在的哨兵表判断旧数据卷的基线编号。"""
+    with conn.cursor() as cur:
+        for num, regclass_name in BASELINE_SENTINELS:
+            cur.execute("SELECT to_regclass(%s)", (regclass_name,))
+            row = cur.fetchone()
+            if row and row[0] is not None:
+                return num
+    return 0
+
+
+def run_migrations(
+    conn,
+    ddl_dir: Path,
+    *,
+    dry_run: bool = False,
+    baseline_up_to: int | None = None,
+    statement_timeout_ms: int = 600_000,
+) -> dict:
+    migrations = discover_migrations(ddl_dir)
+    applied_now: list[str] = []
+    baselined: list[str] = []
+    skipped: list[str] = []
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+    try:
+        ensure_ledger_table(conn)
+        conn.commit()
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT filename FROM bp_schema_migration")
+            existing = {row[0] for row in cur.fetchall()}
+
+        effective_baseline = baseline_up_to
+        if effective_baseline is None and not existing:
+            effective_baseline = detect_existing_baseline(conn)
+
+        if effective_baseline and effective_baseline > 0:
+            for path in migrations:
+                num = migration_number(path.name)
+                if num is not None and num <= effective_baseline and path.name not in existing:
+                    baselined.append(path.name)
+                    if not dry_run:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                INSERT INTO bp_schema_migration (filename, sha256, note)
+                                VALUES (%s, %s, 'baseline_detected')
+                                ON CONFLICT (filename) DO NOTHING
+                                """,
+                                (path.name, file_sha256(path)),
+                            )
+                    existing.add(path.name)
+            if baselined and not dry_run:
+                conn.commit()
+                logger.info(
+                    "检测到既有数据卷基线（<= %d），已登记 %d 个历史迁移不重复执行",
+                    effective_baseline,
+                    len(baselined),
+                )
+
+        for path in migrations:
+            if path.name in existing:
+                skipped.append(path.name)
+                continue
+            if dry_run:
+                applied_now.append(path.name)
+                continue
+            sql = path.read_text(encoding="utf-8")
+            digest = file_sha256(path)
+            started = time.perf_counter()
+            logger.info("执行迁移: %s", path.name)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (str(statement_timeout_ms),),
+                )
+                cur.execute(sql, prepare=False)
+                cur.execute(
+                    """
+                    INSERT INTO bp_schema_migration (filename, sha256, note)
+                    VALUES (%s, %s, 'applied')
+                    ON CONFLICT (filename) DO NOTHING
+                    """,
+                    (path.name, digest),
+                )
+            conn.commit()
+            logger.info("迁移完成: %s (%.2fs)", path.name, time.perf_counter() - started)
+            applied_now.append(path.name)
+    finally:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+            conn.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {
+        "applied": applied_now,
+        "baselined": baselined,
+        "skipped": skipped,
+    }
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="执行 Balanced Portfolio 增量 SQL 迁移")
+    parser.add_argument("--ddl-dir", default=str(ROOT / "ddl"), help="DDL 目录路径")
+    parser.add_argument("--dry-run", action="store_true", help="仅打印待执行迁移，不写库")
+    parser.add_argument(
+        "--baseline-up-to",
+        type=int,
+        default=None,
+        help="显式将 <= N 的迁移标记为已应用基线（不执行）",
+    )
+    parser.add_argument("--timeout-ms", type=int, default=600_000, help="单迁移语句超时(ms)")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    logging.basicConfig(
+        level=getattr(logging, os.getenv("BP_LOG_LEVEL", "INFO").upper(), logging.INFO),
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
+    cfg = load_config()
+    with connect(cfg.db) as conn:
+        result = run_migrations(
+            conn,
+            Path(args.ddl_dir),
+            dry_run=args.dry_run,
+            baseline_up_to=args.baseline_up_to,
+            statement_timeout_ms=args.timeout_ms,
+        )
+    logger.info(
+        "迁移检查完成: 新执行=%d, 基线登记=%d, 已跳过=%d",
+        len(result["applied"]),
+        len(result["baselined"]),
+        len(result["skipped"]),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

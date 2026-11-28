@@ -35,9 +35,24 @@ def run_backtest_job(self, task_id: str, portfolio_id: int) -> dict:
         return {"portfolio_id": portfolio_id, "task_id": task_id}
     except Exception as exc:  # noqa: BLE001
         logger.exception("Celery 回测失败 task_id=%s portfolio_id=%s", task_id, portfolio_id)
+        alert_id = None
         with db.get_conn() as conn:
             tasking.mark_failed(conn, task_id, str(exc))
+            try:
+                alert_id = notifications.enqueue_task_failure_event(
+                    conn,
+                    task_id=task_id,
+                    portfolio_id=portfolio_id,
+                    error=str(exc),
+                )
+            except Exception:  # noqa: BLE001 - 告警失败不影响任务状态
+                logger.exception("失败告警入队异常 task_id=%s", task_id)
             conn.commit()
+        if alert_id is not None:
+            try:
+                notifications.dispatch_pending(notification_id=alert_id, limit=1)
+            except Exception:  # noqa: BLE001
+                logger.exception("即时失败告警派发失败 notification_id=%s", alert_id)
         raise
 
 
@@ -212,3 +227,93 @@ def run_dispatch_feishu_commands(command_event_id: int | None = None, limit: int
     result = feishu_commands.dispatch_pending(command_event_id=command_event_id, limit=limit)
     logger.info("飞书命令发件箱巡检完成: %s", result)
     return result
+
+
+@celery_app.task(name="bp_api.daily_data_audit")
+def run_daily_data_audit() -> dict:
+    """Docker/NAS 每日数据体检（子进程执行释放内存，异常项自动推送飞书告警）。"""
+    import json as _json
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "daily_data_audit.py"
+    if not script.is_file():
+        return {"ok": False, "skipped": True, "reason": "scripts/daily_data_audit.py 不存在"}
+
+    proc = subprocess.run(
+        [_sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    report: dict = {}
+    if proc.stdout.strip():
+        try:
+            report = _json.loads(proc.stdout)
+        except ValueError:
+            report = {"raw_stdout": proc.stdout[-1000:]}
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    errors = int(summary.get("error", 0) or 0)
+    warnings = int(summary.get("warn", 0) or 0)
+
+    if errors > 0 or proc.returncode != 0:
+        try:
+            from datetime import date as _date
+
+            parsed_date = None
+            raw_stat_date = report.get("stat_date")
+            if isinstance(raw_stat_date, str) and raw_stat_date:
+                try:
+                    parsed_date = _date.fromisoformat(raw_stat_date)
+                except ValueError:
+                    parsed_date = None
+            settings = load_settings()
+            db.init_pool(settings)
+            with db.get_conn() as conn:
+                notifications.send_data_audit_alert(conn, stat_date=parsed_date)
+                conn.commit()
+        except Exception:  # noqa: BLE001 - 告警发送失败不覆盖审计结果
+            logger.exception("发送每日数据审计飞书告警失败")
+    logger.info(
+        "每日数据体检完成: rc=%s errors=%d warnings=%d",
+        proc.returncode,
+        errors,
+        warnings,
+    )
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "stat_date": report.get("stat_date"),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+@celery_app.task(name="bp_api.compute_mvi")
+def run_compute_mvi() -> dict:
+    """Docker/NAS 市场温度计 MVI 重算（子进程执行，结束后自动回收内存）。"""
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "compute_mvi.py"
+    if not script.is_file():
+        return {"ok": False, "skipped": True, "reason": "scripts/compute_mvi.py 不存在"}
+
+    proc = subprocess.run(
+        [_sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    if proc.returncode != 0:
+        logger.error("MVI 重算失败(rc=%s): %s", proc.returncode, (proc.stderr or proc.stdout)[-800:])
+    else:
+        logger.info("MVI 重算完成: %s", (proc.stdout or "").strip().splitlines()[-1] if proc.stdout.strip() else "ok")
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+    }

@@ -1,0 +1,327 @@
+"""个人 NAS 适配改造回归测试（单用户免登录、自动迁移器、ETL 守护、飞书待机与审计任务）。"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from bp_api import auth, feishu_bot
+from bp_api.main import app
+from bp_api.workers import jobs
+from bp_etl import guard
+from scripts import run_docker_migrations as migrator
+
+
+# ---------------------------------------------------------------------------
+# 1. 单用户免登录模式
+# ---------------------------------------------------------------------------
+def test_single_user_mode_allows_passwordless_admin_bootstrap(monkeypatch):
+    executed: list[tuple[str, tuple | None]] = []
+
+    class _Cur:
+        def __init__(self):
+            self._res = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            norm = " ".join(sql.split())
+            if norm.startswith("SELECT to_regclass"):
+                self._res = ("bp_user",)
+            else:
+                self._res = None
+
+        def fetchone(self):
+            return self._res
+
+    class _Conn:
+        def __init__(self):
+            self.cur = _Cur()
+            self.committed = False
+
+        def cursor(self):
+            return self.cur
+
+        def commit(self):
+            self.committed = True
+
+    conn = _Conn()
+
+    @contextmanager
+    def _get_conn():
+        yield conn
+
+    monkeypatch.setattr(auth.db, "get_conn", _get_conn)
+    monkeypatch.setattr(
+        auth,
+        "settings",
+        SimpleNamespace(
+            admin_email="owner@nas.local",
+            admin_initial_password=None,
+            single_user_mode=True,
+        ),
+    )
+    monkeypatch.delenv("BP_SINGLE_USER_MODE", raising=False)
+    monkeypatch.setattr(auth, "hash_password", lambda raw: f"hashed:{len(raw)}")
+
+    auth.ensure_admin()
+
+    assert conn.committed
+    assert any("INSERT INTO bp_user" in sql for sql, _ in executed)
+
+
+def test_single_user_mode_bypasses_bearer_and_disables_forced_2fa(monkeypatch):
+    monkeypatch.setenv("BP_SINGLE_USER_MODE", "true")
+    monkeypatch.setattr(
+        auth,
+        "get_user_by_email",
+        lambda email: auth.UserContext(1, email, "admin", True, True),
+    )
+    monkeypatch.setattr(auth, "totp_enabled", lambda _email: False)
+
+    user = auth.require_user("")
+    opt_user = auth.optional_user("")
+    profile = auth.auth_profile(user)
+
+    assert user.is_admin is True
+    assert user.can_manage_assets is True
+    assert opt_user == user
+    assert profile["single_user_mode"] is True
+    assert profile["must_setup_2fa"] is False
+
+    client = TestClient(app)
+    res_me = client.get("/api/auth/me")
+    assert res_me.status_code == 200
+    body = res_me.json()
+    assert body["is_super_admin"] is True
+    assert body["single_user_mode"] is True
+    assert body["must_setup_2fa"] is False
+
+
+def test_normal_mode_still_requires_bearer_token(monkeypatch):
+    monkeypatch.setenv("BP_SINGLE_USER_MODE", "false")
+    with pytest.raises(HTTPException) as exc_info:
+        auth.require_user("")
+    assert exc_info.value.status_code == 401
+    assert auth.optional_user("") is None
+
+
+# ---------------------------------------------------------------------------
+# 2. Docker 自动幂等迁移器
+# ---------------------------------------------------------------------------
+def test_discover_migrations_sorts_numerically_and_appends_dev(tmp_path: Path):
+    for name in (
+        "50_ignored.sql",
+        "100_future.sql",
+        "82_market_data_audit.sql",
+        "51_quote_adjust_dimension.sql",
+        "dev_custom.sql",
+        "schema.sql",
+    ):
+        (tmp_path / name).write_text("-- sql\n", encoding="utf-8")
+
+    found = [p.name for p in migrator.discover_migrations(tmp_path)]
+    assert found == [
+        "51_quote_adjust_dimension.sql",
+        "82_market_data_audit.sql",
+        "100_future.sql",
+        "dev_custom.sql",
+    ]
+
+
+def test_run_migrations_baselines_existing_volume_and_applies_only_new(tmp_path: Path):
+    (tmp_path / "51_old.sql").write_text("SELECT 51;", encoding="utf-8")
+    (tmp_path / "82_old.sql").write_text("SELECT 82;", encoding="utf-8")
+    (tmp_path / "83_new.sql").write_text("SELECT 83;", encoding="utf-8")
+
+    ledger: dict[str, tuple[str, str]] = {}
+    executed_sql: list[str] = []
+
+    class _FakeCur:
+        def __init__(self):
+            self._one = None
+            self._all: list[tuple] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None, **_kwargs):
+            norm = " ".join(sql.split())
+            if norm.startswith("SELECT to_regclass"):
+                target = params[0]
+                self._one = ("bp_data_audit_daily",) if target == "public.bp_data_audit_daily" else (None,)
+            elif norm == "SELECT filename FROM bp_schema_migration":
+                self._all = [(k,) for k in ledger]
+            elif norm.startswith("INSERT INTO bp_schema_migration"):
+                fname, digest = params[0], params[1]
+                note = "baseline_detected" if "baseline_detected" in norm else "applied"
+                ledger.setdefault(fname, (digest, note))
+            elif norm.startswith("SELECT 51") or norm.startswith("SELECT 82") or norm.startswith("SELECT 83"):
+                executed_sql.append(norm)
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return self._all
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCur()
+
+        def commit(self):
+            pass
+
+    conn = _FakeConn()
+    first = migrator.run_migrations(conn, tmp_path)
+    assert first["baselined"] == ["51_old.sql", "82_old.sql"]
+    assert first["applied"] == ["83_new.sql"]
+    assert executed_sql == ["SELECT 83;"]
+
+    # 第二次执行全部跳过，不重复执行任何 SQL
+    second = migrator.run_migrations(conn, tmp_path)
+    assert second["applied"] == []
+    assert second["baselined"] == []
+    assert second["skipped"] == ["51_old.sql", "82_old.sql", "83_new.sql"]
+    assert executed_sql == ["SELECT 83;"]
+
+
+# ---------------------------------------------------------------------------
+# 3. ETL 守护：cgroup 内存感知 + PG 跨容器锁
+# ---------------------------------------------------------------------------
+def test_mem_available_mb_respects_cgroup_v2_limit(monkeypatch):
+    monkeypatch.setattr(guard, "read_meminfo", lambda: {"MemAvailable": 4096 * 1024})
+    monkeypatch.setattr(guard, "cgroup_available_mb", lambda: 512)
+    assert guard.mem_available_mb() == 512
+
+
+def test_heavy_lock_uses_pg_advisory_lock_when_enabled(monkeypatch):
+    calls: list[str] = []
+
+    class _Cur:
+        def __init__(self, acquire_ok: bool):
+            self.acquire_ok = acquire_ok
+            self._one = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            calls.append(sql)
+            if "pg_try_advisory_lock" in sql:
+                self._one = (self.acquire_ok,)
+
+        def fetchone(self):
+            return self._one
+
+    def _make_connect(acquire_ok: bool):
+        @contextmanager
+        def _connect(_db):
+            class _Conn:
+                def cursor(self):
+                    return _Cur(acquire_ok)
+
+                def commit(self):
+                    pass
+
+            yield _Conn()
+
+        return _connect
+
+    import bp_ingest.config
+    import bp_ingest.db
+
+    monkeypatch.setattr(bp_ingest.config, "load_config", lambda: SimpleNamespace(db=object()))
+    monkeypatch.setattr(bp_ingest.db, "connect", _make_connect(True))
+
+    with guard.heavy_lock(use_pg_lock=True):
+        pass
+    assert any("pg_try_advisory_lock" in c for c in calls)
+    assert any("pg_advisory_unlock" in c for c in calls)
+
+    monkeypatch.setattr(bp_ingest.db, "connect", _make_connect(False))
+    with pytest.raises(guard.HeavyJobBusy):
+        with guard.heavy_lock(use_pg_lock=True):
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 4. feishu-bot 禁用时待机模式（避免 Docker 重启循环）
+# ---------------------------------------------------------------------------
+def test_feishu_bot_idles_when_disabled_in_docker(monkeypatch):
+    monkeypatch.setenv("BP_FEISHU_IDLE_WHEN_DISABLED", "1")
+    monkeypatch.setattr(
+        feishu_bot,
+        "load_command_config",
+        lambda: SimpleNamespace(enabled=False),
+    )
+    monkeypatch.setattr(
+        feishu_bot,
+        "load_feishu_config",
+        lambda: SimpleNamespace(enabled=False),
+    )
+    slept: list[int] = []
+
+    def _fake_sleep(seconds: int):
+        slept.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(feishu_bot.time, "sleep", _fake_sleep)
+    assert feishu_bot.main() == 0
+    assert slept == [3600]
+
+
+# ---------------------------------------------------------------------------
+# 5. 每日数据体检任务触发飞书告警
+# ---------------------------------------------------------------------------
+def test_daily_data_audit_task_triggers_feishu_alert_on_errors(monkeypatch):
+    import subprocess
+
+    fake_stdout = '{"stat_date": "2026-11-28", "summary": {"ok": 10, "warn": 1, "error": 2}}'
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout=fake_stdout, stderr=""),
+    )
+    monkeypatch.setattr(jobs, "load_settings", lambda: object())
+    monkeypatch.setattr(jobs.db, "init_pool", lambda _s: None)
+
+    alerted: list[object] = []
+
+    @contextmanager
+    def _fake_conn():
+        class _C:
+            def commit(self):
+                pass
+
+        yield _C()
+
+    monkeypatch.setattr(jobs.db, "get_conn", _fake_conn)
+    monkeypatch.setattr(
+        jobs.notifications,
+        "send_data_audit_alert",
+        lambda _conn, stat_date=None: alerted.append(stat_date) or {"sent": True},
+    )
+
+    result = jobs.run_daily_data_audit()
+    assert result["ok"] is False
+    assert result["errors"] == 2
+    assert result["warnings"] == 1
+    assert len(alerted) == 1
+    assert str(alerted[0]) == "2026-11-28"

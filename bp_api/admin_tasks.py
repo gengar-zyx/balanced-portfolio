@@ -12,9 +12,9 @@ import logging
 import os
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 
-from . import auth, data_health, db
+from . import auth, data_health, db, feishu_commands, notifications, tasking
 from .repositories import _json_safe
 
 logger = logging.getLogger(__name__)
@@ -379,6 +379,141 @@ def query_etl_progress(conn: Any, *, etl_limit: int = 20) -> dict[str, Any]:
         }
 
 
+def query_feishu_queues(conn: Any, *, limit: int = 20) -> dict[str, Any]:
+    """Query Feishu outbound notification outbox and inbound command event queues."""
+    has_outbox = _table_exists(conn, "bp_notification_outbox")
+    has_commands = _table_exists(conn, "bp_feishu_command_event")
+    if not has_outbox and not has_commands:
+        return {
+            "available": False,
+            "outbox_summary": {"pending": 0, "sending": 0, "sent": 0, "failed": 0, "exhausted": 0, "total": 0},
+            "command_summary": {"pending": 0, "sending": 0, "sent": 0, "failed": 0, "exhausted": 0, "total": 0},
+            "notifications": [],
+            "commands": [],
+        }
+
+    def _empty_summary() -> dict[str, int]:
+        return {"pending": 0, "sending": 0, "sent": 0, "failed": 0, "exhausted": 0, "total": 0}
+
+    outbox_summary = _empty_summary()
+    command_summary = _empty_summary()
+    notif_items: list[dict[str, Any]] = []
+    cmd_items: list[dict[str, Any]] = []
+
+    try:
+        has_portfolio = _table_exists(conn, "bp_portfolio")
+        if has_outbox:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status, COUNT(*) FROM bp_notification_outbox GROUP BY status")
+                for st, cnt in cur.fetchall():
+                    n = int(cnt or 0)
+                    outbox_summary["total"] += n
+                    if st in outbox_summary:
+                        outbox_summary[str(st)] = n
+
+                pjoin = "LEFT JOIN bp_portfolio p ON p.portfolio_id = n.portfolio_id" if has_portfolio else ""
+                pname = "p.name" if has_portfolio else "NULL::text"
+                cur.execute(
+                    f"""SELECT n.notification_id, n.channel, n.event_type, n.portfolio_id,
+                               {pname} AS portfolio_name, n.method, n.trade_date,
+                               n.status, n.attempts, n.next_attempt_at, n.sent_at,
+                               n.last_error, n.created_at, n.updated_at
+                        FROM bp_notification_outbox n
+                        {pjoin}
+                        ORDER BY
+                            CASE n.status
+                                WHEN 'failed' THEN 0
+                                WHEN 'exhausted' THEN 1
+                                WHEN 'pending' THEN 2
+                                WHEN 'sending' THEN 3
+                                ELSE 4
+                            END ASC,
+                            n.created_at DESC,
+                            n.notification_id DESC
+                        LIMIT %s""",
+                    (limit,),
+                )
+                for r in cur.fetchall():
+                    notif_items.append(
+                        {
+                            "notification_id": int(r[0]),
+                            "channel": r[1],
+                            "event_type": r[2],
+                            "portfolio_id": int(r[3]) if r[3] is not None else None,
+                            "portfolio_name": r[4],
+                            "method": r[5],
+                            "trade_date": _iso(r[6]),
+                            "status": r[7],
+                            "attempts": int(r[8] or 0),
+                            "next_attempt_at": _iso(r[9]),
+                            "sent_at": _iso(r[10]),
+                            "last_error": r[11],
+                            "created_at": _iso(r[12]),
+                            "updated_at": _iso(r[13]),
+                        }
+                    )
+
+        if has_commands:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status, COUNT(*) FROM bp_feishu_command_event GROUP BY status")
+                for st, cnt in cur.fetchall():
+                    n = int(cnt or 0)
+                    command_summary["total"] += n
+                    if st in command_summary:
+                        command_summary[str(st)] = n
+
+                cur.execute(
+                    """SELECT command_event_id, chat_type, command, argument,
+                              status, attempts, next_attempt_at, replied_at,
+                              last_error, created_at, updated_at
+                       FROM bp_feishu_command_event
+                       ORDER BY
+                           CASE status
+                               WHEN 'failed' THEN 0
+                               WHEN 'exhausted' THEN 1
+                               WHEN 'pending' THEN 2
+                               WHEN 'sending' THEN 3
+                               ELSE 4
+                           END ASC,
+                           created_at DESC,
+                           command_event_id DESC
+                       LIMIT %s""",
+                    (limit,),
+                )
+                for r in cur.fetchall():
+                    cmd_items.append(
+                        {
+                            "command_event_id": int(r[0]),
+                            "chat_type": r[1],
+                            "command": r[2],
+                            "argument": r[3],
+                            "status": r[4],
+                            "attempts": int(r[5] or 0),
+                            "next_attempt_at": _iso(r[6]),
+                            "replied_at": _iso(r[7]),
+                            "last_error": r[8],
+                            "created_at": _iso(r[9]),
+                            "updated_at": _iso(r[10]),
+                        }
+                    )
+        return {
+            "available": True,
+            "outbox_summary": outbox_summary,
+            "command_summary": command_summary,
+            "notifications": notif_items,
+            "commands": cmd_items,
+        }
+    except Exception:  # noqa: BLE001 - 飞书队列异常不阻断主任务页展示
+        logger.warning("读取飞书消息队列失败，降级为空状态", exc_info=True)
+        return {
+            "available": False,
+            "outbox_summary": _empty_summary(),
+            "command_summary": _empty_summary(),
+            "notifications": [],
+            "commands": [],
+        }
+
+
 def register_routes(app: FastAPI) -> None:
     @app.get("/api/admin/tasks")
     def list_admin_tasks(
@@ -388,6 +523,7 @@ def register_routes(app: FastAPI) -> None:
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
         etl_limit: int = Query(20, ge=1, le=100),
+        feishu_limit: int = Query(20, ge=1, le=100),
         _user: auth.UserContext = Depends(auth.require_super_admin),
     ) -> dict[str, Any]:
         with db.get_conn() as conn:
@@ -401,6 +537,7 @@ def register_routes(app: FastAPI) -> None:
                 offset=offset,
             )
             etl = query_etl_progress(conn, etl_limit=etl_limit)
+            feishu = query_feishu_queues(conn, limit=feishu_limit)
 
         return {
             "summary": summary,
@@ -409,6 +546,76 @@ def register_routes(app: FastAPI) -> None:
             "limit": limit,
             "offset": offset,
             "etl": etl,
+            "feishu": feishu,
             "task_mode": os.getenv("BP_TASK_MODE", "celery").lower(),
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
+
+    @app.post("/api/admin/tasks/notifications/{notification_id}/retry")
+    def retry_feishu_notification(
+        notification_id: int,
+        background_tasks: BackgroundTasks,
+        _user: auth.UserContext = Depends(auth.require_super_admin),
+    ) -> dict[str, Any]:
+        """重置失败/待发的飞书通知并立即触发重推。"""
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status FROM bp_notification_outbox WHERE notification_id = %s",
+                    (notification_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(404, "通知记录不存在")
+                if row[0] == "sent":
+                    raise HTTPException(409, "该通知已发送成功，无需重推")
+                cur.execute(
+                    """UPDATE bp_notification_outbox
+                       SET status='pending', attempts=0, next_attempt_at=now(),
+                           locked_at=NULL, last_error=NULL, updated_at=now()
+                       WHERE notification_id=%s""",
+                    (notification_id,),
+                )
+            conn.commit()
+        celery_id = tasking.enqueue_task("bp_api.dispatch_notifications", {})
+        if not celery_id:
+            background_tasks.add_task(
+                notifications.dispatch_pending, notification_id=notification_id, limit=1
+            )
+        return {"ok": True, "notification_id": notification_id, "dispatched": "celery" if celery_id else "inline"}
+
+    @app.post("/api/admin/tasks/feishu-commands/{command_event_id}/retry")
+    def retry_feishu_command(
+        command_event_id: int,
+        background_tasks: BackgroundTasks,
+        _user: auth.UserContext = Depends(auth.require_super_admin),
+    ) -> dict[str, Any]:
+        """重置失败/待回复的飞书机器人命令并立即触发重试回复。"""
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status FROM bp_feishu_command_event WHERE command_event_id = %s",
+                    (command_event_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(404, "命令记录不存在")
+                if row[0] == "sent":
+                    raise HTTPException(409, "该命令已回复成功，无需重试")
+                cur.execute(
+                    """UPDATE bp_feishu_command_event
+                       SET status='pending', attempts=0, next_attempt_at=now(),
+                           locked_at=NULL, last_error=NULL, updated_at=now()
+                       WHERE command_event_id=%s""",
+                    (command_event_id,),
+                )
+            conn.commit()
+        celery_id = tasking.enqueue_task(
+            "bp_api.dispatch_feishu_commands",
+            {"command_event_id": command_event_id, "limit": 1},
+        )
+        if not celery_id:
+            background_tasks.add_task(
+                feishu_commands.dispatch_pending, command_event_id=command_event_id, limit=1
+            )
+        return {"ok": True, "command_event_id": command_event_id, "dispatched": "celery" if celery_id else "inline"}

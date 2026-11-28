@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -36,19 +38,46 @@ class AgentIdentity:
         return auth.UserContext(self.user_id, self.email, 'user', False)
 
 
+_PEPPER_FALLBACK_DOMAIN = 'bp-agent-token-pepper:v1:'
+
+
+def _pepper() -> str:
+    """Resolve HMAC pepper: BP_AGENT_TOKEN_PEPPER -> BP_API_TOKEN_PEPPER -> derived from BP_JWT_SECRET."""
+    for env_name in ('BP_AGENT_TOKEN_PEPPER', 'BP_API_TOKEN_PEPPER'):
+        val = os.getenv(env_name, '').strip()
+        if val:
+            return val
+    jwt_secret = os.getenv('BP_JWT_SECRET', '').strip()
+    if jwt_secret:
+        return hashlib.sha256(f'{_PEPPER_FALLBACK_DOMAIN}{jwt_secret}'.encode('utf-8')).hexdigest()
+    return ''
+
+
+def legacy_token_hash(token: str) -> str:
+    """Unsalted SHA-256 used before peppered HMAC upgrade (kept for seamless migration)."""
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
 def token_hash(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
+    pepper = _pepper()
+    if not pepper:
+        return legacy_token_hash(token)
+    return hmac.new(pepper.encode('utf-8'), token.encode('utf-8'), hashlib.sha256).hexdigest()
 
 
 def authenticate_token(token: str) -> AgentIdentity:
     if not token.startswith('bp_agent_') or len(token) > 200:
         raise HTTPException(401, 'Agent 令牌无效或已过期')
+    current_hash = token_hash(token)
+    legacy_hash = legacy_token_hash(token)
+    candidates = [current_hash] if current_hash == legacy_hash else [current_hash, legacy_hash]
     with db.get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute('''UPDATE bp_agent_token t SET last_used_at=now()
-                FROM bp_user u WHERE t.owner_user_id=u.user_id AND t.token_hash=%s
+            cur.execute('''UPDATE bp_agent_token t
+                SET last_used_at=now(), token_hash=%s
+                FROM bp_user u WHERE t.owner_user_id=u.user_id AND t.token_hash = ANY(%s)
                 AND t.revoked_at IS NULL AND t.expires_at>now() AND u.status='active'
-                RETURNING u.user_id, t.token_id, t.scopes, u.email''', (token_hash(token),))
+                RETURNING u.user_id, t.token_id, t.scopes, u.email''', (current_hash, candidates))
             row = cur.fetchone()
         conn.commit()
     if not row:

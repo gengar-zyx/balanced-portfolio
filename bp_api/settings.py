@@ -18,6 +18,7 @@ class ApiSettings:
     jwt_secret: str
     jwt_expire_hours: int
     admin_initial_password: str | None = None
+    single_user_mode: bool = False
 
 
 def _get_int(key: str, default: int) -> int:
@@ -26,6 +27,13 @@ def _get_int(key: str, default: int) -> int:
         return int(raw) if raw not in (None, "") else default
     except ValueError:
         return default
+
+
+def _get_bool(key: str, default: bool = False) -> bool:
+    raw = os.getenv(key)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_settings() -> ApiSettings:
@@ -49,4 +57,5 @@ def load_settings() -> ApiSettings:
         jwt_secret=jwt_secret,
         jwt_expire_hours=_get_int("BP_JWT_EXPIRE_HOURS", 168),
         admin_initial_password=admin_initial_password,
+        single_user_mode=_get_bool("BP_SINGLE_USER_MODE", False),
     )

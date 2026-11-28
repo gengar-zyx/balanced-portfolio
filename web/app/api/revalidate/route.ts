@@ -16,9 +16,6 @@ import { canRevalidateTag } from "@/lib/revalidate-guard";
  */
 export async function POST(request: NextRequest) {
   const token = await readSessionToken();
-  if (!token) {
-    return NextResponse.json({ detail: "未登录" }, { status: 401 });
-  }
   // body 可选 { tag?: string }, 缺省失效 assets
   let tag = "assets";
   try {
@@ -27,12 +24,11 @@ export async function POST(request: NextRequest) {
   } catch {
     /* 无 body 或非 JSON, 走默认 tag */
   }
-  // 复用 FastAPI 鉴权链拿权威身份(role / can_manage_assets), 不由前端自称
-  const res = await fetch(`${apiBase()}/api/auth/me`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  // 复用 FastAPI 鉴权链拿权威身份(role / can_manage_assets); 单用户免登录模式无需 Cookie 也可鉴权通过
+  const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+  const res = await fetch(`${apiBase()}/api/auth/me`, { headers });
   if (!res.ok) {
-    return NextResponse.json({ detail: "鉴权失败" }, { status: 401 });
+    return NextResponse.json({ detail: token ? "鉴权失败" : "未登录" }, { status: 401 });
   }
   const profile = await res.json().catch(() => null);
   if (!canRevalidateTag(profile, tag)) {

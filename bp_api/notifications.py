@@ -131,11 +131,147 @@ def enqueue_rebalance_event(
     return int(row[0]) if row else None
 
 
+def enqueue_task_failure_event(
+    conn: psycopg.Connection,
+    *,
+    task_id: str | None,
+    portfolio_id: int,
+    error: str,
+    trade_date: date | None = None,
+) -> int | None:
+    """Insert an idempotent Feishu failure alert when a daily_update task fails."""
+    if not load_feishu_config().enabled or not _is_daily_update(conn, task_id):
+        return None
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT name, method FROM bp_portfolio WHERE portfolio_id = %s",
+            (portfolio_id,),
+        )
+        prow = cur.fetchone()
+        portfolio_name = str(prow[0]) if prow and prow[0] else f"组合 #{portfolio_id}"
+        method = str(prow[1]) if prow and prow[1] else "unknown"
+        event_date = trade_date or date.today()
+        payload = {
+            "event_type": "task_failed",
+            "task_id": str(task_id or ""),
+            "task_type": "daily_update",
+            "portfolio_id": portfolio_id,
+            "portfolio_name": portfolio_name,
+            "method": method,
+            "trade_date": event_date.isoformat(),
+            "error": str(error or "未知错误")[:1000],
+        }
+        cur.execute(
+            """INSERT INTO bp_notification_outbox
+                 (channel, event_type, portfolio_id, method, trade_date, payload)
+               VALUES ('feishu', 'task_failed', %s, %s, %s, %s)
+               ON CONFLICT (channel, event_type, portfolio_id, method, trade_date)
+               DO NOTHING
+               RETURNING notification_id""",
+            (portfolio_id, method, event_date, Json(payload)),
+        )
+        row = cur.fetchone()
+    return int(row[0]) if row else None
+
+
+def send_data_audit_alert(
+    conn: psycopg.Connection,
+    *,
+    stat_date: date | None = None,
+    config: FeishuConfig | None = None,
+) -> dict[str, Any]:
+    """Send a Feishu alert card when ``bp_data_audit_daily`` contains error-level rows."""
+    cfg = config or load_feishu_config()
+    if not cfg.enabled:
+        return {"sent": False, "reason": "disabled", "errors": 0}
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.bp_data_audit_daily')")
+        if not (cur.fetchone() or (None,))[0]:
+            return {"sent": False, "reason": "table_missing", "errors": 0}
+        target_date = stat_date
+        if target_date is None:
+            cur.execute("SELECT max(stat_date) FROM bp_data_audit_daily")
+            row = cur.fetchone()
+            target_date = row[0] if row else None
+        if target_date is None:
+            return {"sent": False, "reason": "no_audit_rows", "errors": 0}
+        cur.execute(
+            """SELECT dataset, metric, value, threshold, detail
+               FROM bp_data_audit_daily
+               WHERE stat_date = %s AND status = 'error'
+               ORDER BY dataset, metric""",
+            (target_date,),
+        )
+        failed_rows = cur.fetchall()
+    if not failed_rows:
+        return {"sent": False, "reason": "all_ok", "errors": 0, "stat_date": target_date.isoformat()}
+    payload = {
+        "event_type": "data_audit_alert",
+        "stat_date": target_date.isoformat(),
+        "errors": [
+            {
+                "dataset": str(r[0]),
+                "metric": str(r[1]),
+                "value": float(r[2]) if r[2] is not None else None,
+                "threshold": float(r[3]) if r[3] is not None else None,
+                "detail": str(r[4] or ""),
+            }
+            for r in failed_rows
+        ],
+    }
+    send_feishu(payload, cfg)
+    return {"sent": True, "errors": len(failed_rows), "stat_date": target_date.isoformat()}
+
+
 def _escape_lark_md(value: Any) -> str:
     return feishu_cards.escape_lark_md(value)
 
 
+def _build_task_failed_card(payload: dict) -> dict:
+    portfolio_name = _escape_lark_md(payload.get("portfolio_name") or f"组合 #{payload.get('portfolio_id', '-')}")
+    err = _escape_lark_md(str(payload.get("error") or "未知错误")[:800])
+    content = (
+        f"**组合：** {portfolio_name}（ID {payload.get('portfolio_id', '-')}）\n"
+        f"**任务类型：** {_escape_lark_md(payload.get('task_type') or 'daily_update')}\n"
+        f"**任务 ID：** `{_escape_lark_md(payload.get('task_id') or '-')}`\n"
+        f"**日期：** {payload.get('trade_date') or '-'}\n"
+        f"**错误信息：** {err}"
+    )
+    return feishu_cards.build_card(
+        title=f"自动更新失败告警 · {payload.get('portfolio_name') or payload.get('portfolio_id', '-')}",
+        template="red",
+        elements=[{"tag": "div", "text": {"tag": "lark_md", "content": content}}],
+    )
+
+
+def _build_data_audit_alert_card(payload: dict) -> dict:
+    stat_date = payload.get("stat_date") or "-"
+    errors = payload.get("errors") or []
+    lines = [f"**体检日期：** {stat_date}", f"**异常指标数：** {len(errors)}", ""]
+    for item in errors[:20]:
+        ds = _escape_lark_md(item.get("dataset", "-"))
+        metric = _escape_lark_md(item.get("metric", "-"))
+        val = item.get("value")
+        th = item.get("threshold")
+        val_txt = "-" if val is None else f"{float(val):.4g}"
+        th_txt = "-" if th is None else f"{float(th):.4g}"
+        detail = _escape_lark_md(item.get("detail") or "")
+        lines.append(f"• {ds} / {metric}：当前 {val_txt}（阈值 {th_txt}）{f' · {detail}' if detail else ''}")
+    if len(errors) > 20:
+        lines.append(f"…其余 {len(errors) - 20} 项请前往管理后台「数据健康」查看")
+    return feishu_cards.build_card(
+        title=f"每日数据体检告警 · {stat_date}",
+        template="red",
+        elements=[{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
+    )
+
+
 def build_feishu_card(payload: dict, config: FeishuConfig) -> dict:
+    event_type = payload.get("event_type")
+    if event_type == "task_failed":
+        return _build_task_failed_card(payload)
+    if event_type == "data_audit_alert":
+        return _build_data_audit_alert_card(payload)
     portfolio_name = _escape_lark_md(payload["portfolio_name"])
     method_name = _escape_lark_md(payload["method_name"])
     reason = _escape_lark_md(payload["reason"])

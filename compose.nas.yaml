@@ -1,0 +1,56 @@
+# 可选 NAS 扩展配置：将数据库与 Redis 持久化到宿主机目录，便于群晖/飞牛/Unraid 快照与网盘同步。
+# 用法：
+#   docker compose -f compose.yaml -f compose.nas.yaml up -d
+# 如需启用每日自动 pg_dump 轮转备份：
+#   docker compose -f compose.yaml -f compose.nas.yaml --profile backup up -d
+
+services:
+  db:
+    volumes:
+      - ${BP_DATA_DIR:-./data}/postgres:/var/lib/postgresql
+      - ./ddl/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./ddl/init-docker.sh:/docker-entrypoint-initdb.d/002-migrations.sh:ro
+      - ./ddl:/opt/balanced-portfolio/ddl:ro
+
+  redis:
+    volumes:
+      - ${BP_DATA_DIR:-./data}/redis:/data
+
+  backup:
+    profiles: ["backup"]
+    image: ${BP_DB_IMAGE:-docker.m.daocloud.io/timescale/timescaledb:latest-pg18}
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PGHOST: db
+      PGPORT: "5432"
+      BP_BACKUP_KEEP_DAYS: ${BP_BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ${BP_BACKUP_DIR:-./backups}:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        while true; do
+          now_hm="$$(date +%H%M)"
+          if [ "$$now_hm" = "${BP_BACKUP_TIME_HHMM:-0415}" ]; then
+            ts="$$(date +%Y%m%d_%H%M%S)"
+            out="/backups/bp_$${ts}.dump"
+            echo "[backup] dumping to $${out} ..."
+            pg_dump -Fc -Z 6 --no-owner --no-privileges -f "$${out}.tmp" && mv "$${out}.tmp" "$${out}"
+            find /backups -name 'bp_*.dump' -type f -mtime "+$${BP_BACKUP_KEEP_DAYS:-14}" -delete
+            echo "[backup] completed $${out}"
+            sleep 90
+          fi
+          sleep 30
+        done

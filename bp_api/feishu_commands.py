@@ -21,6 +21,13 @@ from . import db, feishu_cards, notifications, repositories as repo, tasking
 logger = logging.getLogger(__name__)
 
 _COMMAND_RE = re.compile(r"^/position(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
+_VALUATION_RE = re.compile(r"^/valuation(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
+_BASKET_METHOD_LABELS = {
+    "risk_parity": "一篮子 · 风险平价",
+    "equal_weight": "一篮子 · 等权",
+    "risk_budget": "一篮子 · 自定义风险预算",
+    "max_sharpe": "一篮子 · 最大夏普",
+}
 _RETRY_DELAYS_SECONDS = (60, 300, 900, 3600, 10800)
 _REPLY_URL = "https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/reply"
 
@@ -75,8 +82,22 @@ def parse_position_command(text: str) -> str | None:
     return argument
 
 
-def accept_incoming(command: IncomingCommand, config: FeishuCommandConfig | None = None) -> str | None:
-    """Return the parsed argument when the event is an allowed /position command."""
+def parse_command(text: str) -> tuple[str, str] | None:
+    """Parse supported Feishu slash commands: ``/position`` and ``/valuation``."""
+    stripped = text.strip()
+    pos = _COMMAND_RE.fullmatch(stripped)
+    if pos:
+        return "position", (pos.group(1) or "").strip()
+    val = _VALUATION_RE.fullmatch(stripped)
+    if val:
+        return "valuation", (val.group(1) or "").strip()
+    return None
+
+
+def accept_incoming_command(
+    command: IncomingCommand, config: FeishuCommandConfig | None = None
+) -> tuple[str, str] | None:
+    """Return ``(command_name, argument)`` when the event is an allowed slash command."""
     cfg = config or load_command_config()
     if not cfg.enabled or command.message_type != "text":
         return None
@@ -90,19 +111,33 @@ def accept_incoming(command: IncomingCommand, config: FeishuCommandConfig | None
     elif chat_type != "p2p":
         return None
     normalized = normalize_command_text(command.text, command.mention_keys)
-    return parse_position_command(normalized)
+    return parse_command(normalized)
 
 
-def persist_command_event(conn: psycopg.Connection, command: IncomingCommand, argument: str) -> int | None:
+def accept_incoming(command: IncomingCommand, config: FeishuCommandConfig | None = None) -> str | None:
+    """Return the parsed argument when the event is an allowed /position command."""
+    parsed = accept_incoming_command(command, config)
+    if parsed is None or parsed[0] != "position":
+        return None
+    return parsed[1]
+
+
+def persist_command_event(
+    conn: psycopg.Connection,
+    command: IncomingCommand,
+    argument: str,
+    *,
+    command_name: str = "position",
+) -> int | None:
     """Persist an accepted event once; raw event bodies and credentials are never stored."""
     with conn.cursor() as cur:
         cur.execute(
             """INSERT INTO bp_feishu_command_event
                  (event_id, message_id, chat_id, chat_type, command, argument)
-               VALUES (%s,%s,%s,%s,'position',%s)
+               VALUES (%s,%s,%s,%s,%s,%s)
                ON CONFLICT DO NOTHING
                RETURNING command_event_id""",
-            (command.event_id, command.message_id, command.chat_id, command.chat_type, argument or None),
+            (command.event_id, command.message_id, command.chat_id, command.chat_type, command_name, argument or None),
         )
         row = cur.fetchone()
     return int(row[0]) if row else None
@@ -110,11 +145,12 @@ def persist_command_event(conn: psycopg.Connection, command: IncomingCommand, ar
 
 def ingest_command(command: IncomingCommand) -> int | None:
     """Validate, persist, commit, then ask Celery to process an inbound event."""
-    argument = accept_incoming(command)
-    if argument is None:
+    parsed = accept_incoming_command(command)
+    if parsed is None:
         return None
+    command_name, argument = parsed
     with db.get_conn() as conn:
-        command_event_id = persist_command_event(conn, command, argument)
+        command_event_id = persist_command_event(conn, command, argument, command_name=command_name)
         conn.commit()
     if command_event_id is not None:
         tasking.enqueue_task(
@@ -128,9 +164,104 @@ def _error_payload(title: str, message: str) -> dict:
     return {"ok": False, "title": title, "message": message}
 
 
+def _has_table(conn: psycopg.Connection, table_name: str) -> bool:
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+            row = cur.fetchone()
+        return bool(row and row[0] is not None)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _query_basket_position(conn: psycopg.Connection, query_value: str) -> dict | None:
+    """Look up a one-basket portfolio (``bp_basket``) by ID or name."""
+    if not _has_table(conn, "bp_basket"):
+        return None
+    with conn.cursor() as cur:
+        if query_value.isdecimal():
+            cur.execute(
+                """SELECT basket_id, name, method, assets, latest_result
+                   FROM bp_basket WHERE basket_id = %s""",
+                (int(query_value),),
+            )
+            rows = cur.fetchall()
+        else:
+            cur.execute(
+                """SELECT basket_id, name, method, assets, latest_result
+                   FROM bp_basket WHERE lower(name) = lower(%s)
+                   ORDER BY basket_id""",
+                (query_value,),
+            )
+            rows = cur.fetchall()
+    if not rows:
+        return None
+    if len(rows) > 1:
+        candidates = "、".join(f"{r[1]}（basket:{r[0]}）" for r in rows)
+        return _error_payload("篮子名称重复", f"请改用篮子 ID：{candidates}")
+
+    basket_id, name, method, assets, latest_result = rows[0]
+    latest = latest_result if isinstance(latest_result, dict) else {}
+    asset_names: dict[str, str] = {}
+    for a in assets if isinstance(assets, list) else []:
+        if isinstance(a, dict) and a.get("symbol"):
+            sym = str(a["symbol"])
+            src = str(a.get("source") or "")
+            label = str(a.get("name") or a.get("display_name") or sym)
+            asset_names[sym] = label
+            if src:
+                asset_names[f"{sym}@{src}"] = label
+
+    holdings: list[dict[str, Any]] = []
+    if isinstance(latest.get("holdings"), list) and latest["holdings"]:
+        for h in latest["holdings"]:
+            if not isinstance(h, dict):
+                continue
+            key = str(h.get("key") or h.get("symbol") or "")
+            weight = float(h.get("weight") or 0.0)
+            holdings.append({"key": key, "name": str(h.get("name") or asset_names.get(key, key)), "weight": weight})
+    elif isinstance(latest.get("weights"), dict) and latest["weights"]:
+        for key, weight in latest["weights"].items():
+            holdings.append({"key": str(key), "name": asset_names.get(str(key), str(key)), "weight": float(weight)})
+    elif isinstance(latest.get("rebalances"), list) and latest["rebalances"]:
+        last_rb = latest["rebalances"][-1]
+        tw = last_rb.get("target_weights") if isinstance(last_rb, dict) else None
+        if isinstance(tw, dict):
+            for key, weight in tw.items():
+                holdings.append({"key": str(key), "name": asset_names.get(str(key), str(key)), "weight": float(weight)})
+
+    if not holdings:
+        return _error_payload("暂无当前持仓", f"一篮子组合“{name}”尚无已保存的回测持仓结果。")
+
+    holdings.sort(key=lambda item: -item["weight"])
+    as_of = latest.get("as_of_date") or latest.get("end_date")
+    holding_date = latest.get("holding_date") or as_of or "-"
+    return {
+        "ok": True,
+        "portfolio_id": int(basket_id),
+        "portfolio_name": f"{name}（一篮子）",
+        "method": method,
+        "method_name": _BASKET_METHOD_LABELS.get(str(method), f"一篮子 · {method}"),
+        "data_as_of_date": str(as_of) if as_of else None,
+        "holding_date": str(holding_date),
+        "holdings": holdings,
+        "total_weight": sum(item["weight"] for item in holdings),
+        "kind": "basket",
+    }
+
+
 def query_position(conn: psycopg.Connection, argument: str | None) -> dict:
-    """Read the current strategy's most recent rebalance target weights."""
+    """Read the current strategy's most recent rebalance target weights (supports portfolios & baskets)."""
     value = (argument or "").strip()
+    if value.lower().startswith("basket:"):
+        target = value.split(":", 1)[1].strip()
+        if not target:
+            return _error_payload("缺少篮子标识", "用法：/position basket:<篮子ID或名称>")
+        basket_res = _query_basket_position(conn, target)
+        if basket_res is not None:
+            return basket_res
+        return _error_payload("篮子不存在", f"未找到一篮子组合“{target}”。")
+
     if not value:
         portfolio_id = repo.get_demo_id(conn)
         if portfolio_id is None:
@@ -147,6 +278,9 @@ def query_position(conn: psycopg.Connection, argument: str | None) -> dict:
             )
             matches = cur.fetchall()
         if not matches:
+            basket_res = _query_basket_position(conn, value)
+            if basket_res is not None:
+                return basket_res
             return _error_payload("组合不存在", f"未找到名称为“{value}”的组合。可改用 /position <组合ID>。")
         if len(matches) > 1:
             candidates = "、".join(f"{row[1]}（ID {row[0]}）" for row in matches)
@@ -296,6 +430,138 @@ def reply_feishu(message_id: str, card: dict, config: notifications.FeishuConfig
         _reply_once(message_id, card, cfg, token)
 
 
+def query_valuation(conn: psycopg.Connection, argument: str | None) -> dict:
+    """Query market broad valuation overview or a specific index valuation card."""
+    from . import repositories_valuation as rv
+    from .valuation import _BROAD_PROXY_CODES
+
+    value = (argument or "").strip()
+    if not value:
+        proxies = rv.get_broad_proxies(conn, _BROAD_PROXY_CODES, "5y")
+        try:
+            mvi = rv.get_market_valuation_index(conn)
+            mvi_latest = mvi.get("latest") if isinstance(mvi, dict) else None
+        except Exception:  # noqa: BLE001
+            mvi_latest = None
+        if not proxies and not mvi_latest:
+            return _error_payload("暂无估值数据", "指数估值表尚未初始化或暂无最新快照。")
+        return {"ok": True, "mode": "overview", "proxies": proxies, "mvi_latest": mvi_latest}
+
+    detail = rv.get_index_detail(conn, value)
+    if detail is None:
+        rows, _total = rv.get_index_list(
+            conn, query=value, window="5y", only_with_valuation=False, limit=5, offset=0
+        )
+        if not rows:
+            return _error_payload("未找到指数", f"未匹配到代码或名称为“{value}”的指数。")
+        if len(rows) > 1 and not any(str(r.get("name", "")).lower() == value.lower() for r in rows):
+            cands = "、".join(f"{r.get('name')}（{r.get('index_code')}）" for r in rows[:5])
+            return _error_payload("匹配到多个指数", f"请指定具体代码：{cands}")
+        chosen = next(
+            (r for r in rows if str(r.get("name", "")).lower() == value.lower()),
+            rows[0],
+        )
+        detail = rv.get_index_detail(conn, str(chosen["index_code"])) or chosen
+
+    code = str(detail.get("index_code") or value)
+    trackers = rv.get_index_tracker_funds(conn, code)[:3]
+    return {"ok": True, "mode": "detail", "detail": detail, "trackers": trackers}
+
+
+def _fmt_num(val: Any, suffix: str = "", digits: int = 2) -> str:
+    if val is None:
+        return "-"
+    try:
+        return f"{float(val):.{digits}f}{suffix}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _fmt_pct(val: Any, digits: int = 1) -> str:
+    if val is None:
+        return "-"
+    try:
+        num = float(val)
+        return f"{num * 100:.{digits}f}%" if abs(num) <= 1.5 else f"{num:.{digits}f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def build_valuation_card(payload: dict) -> dict:
+    if not payload.get("ok"):
+        return feishu_cards.build_card(
+            title=str(payload.get("title", "估值查询失败")),
+            template="red",
+            elements=[
+                {"tag": "div", "text": {"tag": "lark_md", "content": _escape_lark_md(payload.get("message", "未知错误"))}},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": "用法：/valuation [指数代码或名称]，留空查看核心宽基总览",
+                        "text_size": "notation",
+                        "text_color": "grey",
+                    },
+                },
+            ],
+        )
+
+    if payload.get("mode") == "overview":
+        lines: list[str] = []
+        mvi = payload.get("mvi_latest")
+        if isinstance(mvi, dict) and mvi.get("mvi") is not None:
+            lines.append(
+                f"**全市场温度计 (MVI)：** {_fmt_num(mvi.get('mvi'), '', 1)}（{mvi.get('regime') or mvi.get('level') or '-'} · {mvi.get('as_of') or '-'}）"
+            )
+            lines.append("")
+        lines.append("**核心宽基近 5 年估值概览**")
+        for item in payload.get("proxies", []):
+            name = _escape_lark_md(item.get("name") or item.get("index_code") or "-")
+            code = item.get("index_code") or ""
+            pe = _fmt_num(item.get("pe_ttm"))
+            pe_pct = _fmt_pct(item.get("pe_pct_5y") or item.get("pe_percentile"))
+            pb = _fmt_num(item.get("pb"))
+            level = _escape_lark_md(item.get("valuation_level") or item.get("level") or "-")
+            lines.append(f"• {name}（{code}）：PE {pe}（{pe_pct}）｜PB {pb}｜{level}")
+        return feishu_cards.build_card(
+            title="市场估值总览",
+            template="blue",
+            elements=[{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
+        )
+
+    detail = payload.get("detail") or {}
+    name = detail.get("name") or detail.get("index_code") or "指数估值"
+    code = detail.get("index_code") or "-"
+    pe_stats = detail.get("pe_stats") if isinstance(detail.get("pe_stats"), dict) else {}
+    pb_stats = detail.get("pb_stats") if isinstance(detail.get("pb_stats"), dict) else {}
+    level = detail.get("valuation_level") or pe_stats.get("level") or "-"
+    template = "green" if level == "低估" else "red" if level == "高估" else "blue"
+    summary = (
+        f"**指数：** {_escape_lark_md(name)}（{_escape_lark_md(code)}）\n"
+        f"**数据日期：** {detail.get('trade_date') or detail.get('as_of') or '-'}\n"
+        f"**估值状态：** {_escape_lark_md(level)}\n"
+        f"**PE-TTM：** {_fmt_num(detail.get('pe_ttm'))}（5Y分位 {_fmt_pct(pe_stats.get('percentile'))}）\n"
+        f"**PB：** {_fmt_num(detail.get('pb'))}（5Y分位 {_fmt_pct(pb_stats.get('percentile'))}）\n"
+        f"**股息率 / ROE：** {_fmt_pct(detail.get('dividend_yield_ttm'))} / {_fmt_pct(detail.get('roe'))}"
+    )
+    elements: list[dict] = [{"tag": "div", "text": {"tag": "lark_md", "content": summary}}]
+    trackers = payload.get("trackers") or []
+    if trackers:
+        tlines = ["**主要跟踪基金（按规模）**"]
+        for tr in trackers:
+            tname = _escape_lark_md(tr.get("name") or tr.get("fund_code") or "-")
+            tcode = tr.get("fund_code") or "-"
+            aum = tr.get("aum")
+            aum_str = f" · 规模 {float(aum) / 1e8:.1f}亿" if aum is not None else ""
+            tlines.append(f"• {tname}（{tcode}）{aum_str}")
+        elements.extend(({"tag": "hr"}, {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(tlines)}}))
+    return feishu_cards.build_card(
+        title=f"指数估值 · {name}",
+        template=template,
+        elements=elements,
+    )
+
+
 def _claim_one(max_attempts: int, command_event_id: int | None = None) -> dict | None:
     with db.get_conn() as conn:
         with conn.cursor() as cur:
@@ -320,14 +586,21 @@ def _claim_one(max_attempts: int, command_event_id: int | None = None) -> dict |
                    UPDATE bp_feishu_command_event AS e
                    SET status='sending', attempts=e.attempts+1, locked_at=now(), updated_at=now()
                    FROM candidate WHERE e.command_event_id=candidate.command_event_id
-                   RETURNING e.command_event_id, e.message_id, e.argument, e.attempts""",
+                   RETURNING e.command_event_id, e.message_id, e.argument, e.attempts, e.command""",
                 (max_attempts, command_event_id, command_event_id),
             )
             row = cur.fetchone()
         conn.commit()
     if not row:
         return None
-    return {"command_event_id": int(row[0]), "message_id": row[1], "argument": row[2] or "", "attempts": int(row[3])}
+    cmd = str(row[4]).strip().lower() if len(row) > 4 and row[4] else "position"
+    return {
+        "command_event_id": int(row[0]),
+        "message_id": row[1],
+        "argument": row[2] or "",
+        "attempts": int(row[3]),
+        "command": cmd,
+    }
 
 
 def _mark_sent(command_event_id: int, payload: dict) -> None:
@@ -374,10 +647,14 @@ def dispatch_pending(command_event_id: int | None = None, limit: int = 20) -> di
         snapshot = None
         current_id = claimed["command_event_id"]
         try:
+            cmd = claimed.get("command") or "position"
             with db.get_conn() as conn:
-                payload = query_position(conn, claimed["argument"])
-            card = build_position_card(payload)
-            snapshot = {"result": payload, "card": card}
+                if cmd == "valuation":
+                    payload = query_valuation(conn, claimed["argument"])
+                else:
+                    payload = query_position(conn, claimed["argument"])
+            card = build_valuation_card(payload) if cmd == "valuation" else build_position_card(payload)
+            snapshot = {"command": cmd, "result": payload, "card": card}
             reply_feishu(claimed["message_id"], card, feishu)
             _mark_sent(current_id, snapshot)
             sent += 1

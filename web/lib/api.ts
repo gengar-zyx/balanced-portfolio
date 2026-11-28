@@ -552,6 +552,8 @@ export interface AuthProfile {
   totp_enabled: boolean;
   /** 管理员尚未绑定 TOTP 时为 true，前端需强制其绑定 */
   must_setup_2fa: boolean;
+  /** 个人 NAS 单用户免登录模式 */
+  single_user_mode?: boolean;
 }
 
 export interface AdminUser {
@@ -644,6 +646,54 @@ export interface AdminEtlProgress {
   runs: AdminEtlRunItem[];
 }
 
+export interface AdminFeishuQueueSummary {
+  pending: number;
+  sending: number;
+  sent: number;
+  failed: number;
+  exhausted: number;
+  total: number;
+}
+
+export interface AdminFeishuNotificationItem {
+  notification_id: number;
+  channel: string;
+  event_type: string;
+  portfolio_id: number | null;
+  portfolio_name: string | null;
+  method: string;
+  trade_date: string | null;
+  status: "pending" | "sending" | "sent" | "failed" | "exhausted" | string;
+  attempts: number;
+  next_attempt_at: string | null;
+  sent_at: string | null;
+  last_error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminFeishuCommandItem {
+  command_event_id: number;
+  chat_type: string;
+  command: string;
+  argument: string | null;
+  status: "pending" | "sending" | "sent" | "failed" | "exhausted" | string;
+  attempts: number;
+  next_attempt_at: string | null;
+  replied_at: string | null;
+  last_error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminFeishuQueues {
+  available: boolean;
+  outbox_summary: AdminFeishuQueueSummary;
+  command_summary: AdminFeishuQueueSummary;
+  notifications: AdminFeishuNotificationItem[];
+  commands: AdminFeishuCommandItem[];
+}
+
 export interface AdminTasksResponse {
   summary: AdminTaskSummary;
   tasks: AdminTaskItem[];
@@ -651,6 +701,7 @@ export interface AdminTasksResponse {
   limit: number;
   offset: number;
   etl: AdminEtlProgress;
+  feishu?: AdminFeishuQueues;
   task_mode: string;
   generated_at: string;
 }
@@ -1092,6 +1143,16 @@ export const api = {
     req<{ data: { accepted: boolean; dataset: string } | null; error?: { code: string; message: string } | null }>(
       "/api/admin/data-health/replay",
       { method: "POST", body: JSON.stringify({ dataset, ...(opts ?? {}) }) },
+    ),
+  retryFeishuNotification: (notificationId: number) =>
+    req<{ ok: boolean; notification_id: number; dispatched: string }>(
+      `/api/admin/tasks/notifications/${notificationId}/retry`,
+      { method: "POST" },
+    ),
+  retryFeishuCommand: (commandEventId: number) =>
+    req<{ ok: boolean; command_event_id: number; dispatched: string }>(
+      `/api/admin/tasks/feishu-commands/${commandEventId}/retry`,
+      { method: "POST" },
     ),
   saveAdminAsset: (input: {
     symbol: string; source: string; name: string; category?: string | null; start_date?: string | null; is_deleted?: number; adjust?: string | null;

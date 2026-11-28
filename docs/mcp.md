@@ -73,10 +73,11 @@
 
 | 业务 | 工具 |
 | --- | --- |
-| 能力发现 | `get_capabilities` |
-| 资产与实际 ETF 代码检索 | `list_assets`, `search_securities` |
-| 组合 | `list_portfolios`, `get_portfolio`, `create_portfolio`, `update_portfolio`, `copy_portfolio`, `run_backtest` |
+| 能力发现与数据新鲜度 | `get_capabilities`, `get_data_freshness` |
+| 资产与证券检索 | `list_assets`, `search_securities`, `preview_portfolio_coverage` |
+| 组合（四象限与一篮子） | `list_portfolios`, `get_portfolio`, `create_portfolio`, `update_portfolio`, `copy_portfolio`, `run_backtest`, `list_baskets`, `get_basket` |
 | 回测结果与目标配置 | `get_backtest_result`, `get_target_allocation` |
+| 指数估值与温度计 | `get_valuation_overview`, `list_index_valuations`, `get_index_valuation_detail` |
 | CFFEX | `get_cffex_snapshot`, `get_cffex_history`, `get_cffex_statistics` |
 | 加密货币 | `get_crypto_correlation` |
 | OTC 参数 | `list_otc_underlyings`, `get_otc_market_inputs`, `get_otc_observation_dates` |

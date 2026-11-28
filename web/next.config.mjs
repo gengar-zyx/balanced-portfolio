@@ -2,6 +2,7 @@
 const API_BASE = process.env.BP_API_BASE || "http://localhost:8000";
 
 const nextConfig = {
+  output: "standalone",
   cacheComponents: true,
   reactStrictMode: true,
   experimental: {

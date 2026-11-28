@@ -108,10 +108,22 @@ def run_backtest_background(portfolio_id: int, settings: ApiSettings, task_id: s
         logger.info("后台回测完成 portfolio_id=%s", portfolio_id)
     except Exception as exc:  # noqa: BLE001
         if task_id:
+            alert_id = None
             try:
                 with db.get_conn() as conn:
                     tasking.mark_failed(conn, task_id, str(exc))
+                    try:
+                        alert_id = notifications.enqueue_task_failure_event(
+                            conn,
+                            task_id=task_id,
+                            portfolio_id=portfolio_id,
+                            error=str(exc),
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.exception("失败告警入队异常 task_id=%s", task_id)
                     conn.commit()
+                if alert_id is not None:
+                    notifications.dispatch_pending(notification_id=alert_id, limit=1)
             except Exception:  # noqa: BLE001
                 logger.exception("任务失败状态写入失败 task_id=%s", task_id)
         logger.exception("后台回测失败 portfolio_id=%s", portfolio_id)

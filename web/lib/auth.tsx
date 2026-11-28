@@ -17,6 +17,8 @@ interface AuthState {
   totpEnabled: boolean;
   /** 管理员尚未绑定 TOTP，需强制绑定 */
   mustSetup2fa: boolean;
+  /** 个人 NAS 单用户免登录模式 */
+  singleUserMode: boolean;
   ready: boolean;
   login: (email: string, password: string, otpCode?: string) => Promise<"ok" | "requires_2fa">;
   logout: () => void;
@@ -38,6 +40,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [role, setRole] = useState<string | null>(null);
   const [totpEnabled, setTotpEnabled] = useState(false);
   const [mustSetup2fa, setMustSetup2fa] = useState(false);
+  const [singleUserMode, setSingleUserMode] = useState(false);
   const [ready, setReady] = useState(false);
 
   const clearSession = useCallback(() => {
@@ -51,6 +54,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRole(null);
     setTotpEnabled(false);
     setMustSetup2fa(false);
+    setSingleUserMode(false);
   }, []);
 
   const applyProfile = useCallback((profile: AuthProfile) => {
@@ -63,6 +67,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRole(profile.role ?? null);
     setTotpEnabled(!!profile.totp_enabled);
     setMustSetup2fa(!!profile.must_setup_2fa);
+    setSingleUserMode(!!profile.single_user_mode);
   }, []);
 
   const maybeRefreshToken = useCallback(async () => {
@@ -171,7 +176,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   return (
     <AuthContext.Provider
       value={{
-        userId, email, isWhitelisted, isSuperAdmin, canManageAssets, role, totpEnabled, mustSetup2fa,
+        userId, email, isWhitelisted, isSuperAdmin, canManageAssets, role, totpEnabled, mustSetup2fa, singleUserMode,
         ready, login, logout, changePassword, refresh,
       }}
     >

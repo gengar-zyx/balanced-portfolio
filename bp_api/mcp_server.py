@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import agent_tools
+from . import agent_tools, rate_limit
 from .agent_auth import authenticate_token
 
 log = logging.getLogger('bp_api.mcp')
@@ -132,6 +132,12 @@ def create_mcp():
             rid = str(uuid.uuid4())
             log.exception('MCP authentication unavailable request_id=%s', rid)
             await JSONResponse({'error': 'Authentication unavailable', 'request_id': rid}, status_code=503)(scope, receive, send)
+            return
+        try:
+            rate_limit.check(f'mcp:{agent.token_id}', rpm=rate_limit.mcp_limit_per_minute())
+        except HTTPException as exc:
+            headers = {'Cache-Control': 'no-store', **(exc.headers or {})}
+            await JSONResponse({'error': exc.detail}, status_code=exc.status_code, headers=headers)(scope, receive, send)
             return
         if request.method == 'POST':
             body = await request.body()

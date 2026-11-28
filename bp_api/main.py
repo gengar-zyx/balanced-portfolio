@@ -225,6 +225,9 @@ def me(user: auth.UserContext = Depends(auth.require_user)) -> dict:
 @app.post("/api/auth/refresh")
 def refresh_session(request: Request) -> dict:
     """滑动续期: 有效或 grace 窗口内的 token 可换取新 JWT。"""
+    if auth.is_single_user_mode():
+        email = auth.settings.admin_email
+        return {"token": auth.refresh_token(email), "email": email, "single_user_mode": True}
     auth_header = request.headers.get("authorization", "")
     if not auth_header.lower().startswith("bearer "):
         raise HTTPException(401, "需要登录")

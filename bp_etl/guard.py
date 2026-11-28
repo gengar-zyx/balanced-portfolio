@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MIN_MB = 700
 DEFAULT_LOCK_PATH = "/tmp/bp_etl-heavy.lock"
+PG_HEAVY_LOCK_KEY = 704_202_612
+_UNLIMITED_BYTES = 1 << 50
 _PROCESS_LOCK = threading.Lock()
 
 
@@ -53,11 +55,41 @@ def read_meminfo() -> dict[str, int] | None:
     return values
 
 
+def _read_int_file(path: str) -> int | None:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if not raw or raw == "max":
+            return None
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def cgroup_available_mb() -> int | None:
+    """读取容器 cgroup v2/v1 剩余可用内存（MB）；无限制或非容器环境返回 None。"""
+    # cgroup v2
+    max_bytes = _read_int_file("/sys/fs/cgroup/memory.max")
+    cur_bytes = _read_int_file("/sys/fs/cgroup/memory.current")
+    if max_bytes is not None and cur_bytes is not None and 0 < max_bytes < _UNLIMITED_BYTES:
+        return max(0, int((max_bytes - cur_bytes) // (1024 * 1024)))
+    # cgroup v1 fallback
+    v1_limit = _read_int_file("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    v1_usage = _read_int_file("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if v1_limit is not None and v1_usage is not None and 0 < v1_limit < _UNLIMITED_BYTES:
+        return max(0, int((v1_limit - v1_usage) // (1024 * 1024)))
+    return None
+
+
 def mem_available_mb() -> int | None:
     values = read_meminfo()
-    if not values or "MemAvailable" not in values:
-        return None
-    return int(values["MemAvailable"] // 1024)
+    host_mb = int(values["MemAvailable"] // 1024) if values and "MemAvailable" in values else None
+    cg_mb = cgroup_available_mb()
+    if host_mb is not None and cg_mb is not None:
+        return min(host_mb, cg_mb)
+    return cg_mb if cg_mb is not None else host_mb
 
 
 def require_memory(min_mb: int = DEFAULT_MIN_MB) -> None:
@@ -70,9 +102,40 @@ def require_memory(min_mb: int = DEFAULT_MIN_MB) -> None:
         )
 
 
+def _use_pg_lock(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return explicit
+    return os.getenv("BP_ETL_PG_LOCK", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @contextmanager
-def heavy_lock(path: str = DEFAULT_LOCK_PATH) -> Iterator[None]:
-    """全局重活互斥：同一台机器上同时只允许一个 rebuild/全量 run 进程。"""
+def _pg_advisory_heavy_lock(lock_key: int = PG_HEAVY_LOCK_KEY) -> Iterator[None]:
+    """跨容器 PostgreSQL 咨询锁；容器崩溃或连接断开自动释放。"""
+    from bp_ingest.config import load_config
+    from bp_ingest.db import connect
+
+    cfg = load_config()
+    with connect(cfg.db) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+            row = cur.fetchone()
+            acquired = bool(row and row[0])
+        if not acquired:
+            raise HeavyJobBusy("重 ETL 跨容器全局锁被占用（PostgreSQL advisory lock）")
+        try:
+            yield
+        finally:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@contextmanager
+def _local_heavy_lock(path: str = DEFAULT_LOCK_PATH) -> Iterator[None]:
+    """本机重活互斥：同一容器/主机上同时只允许一个 rebuild/全量 run 进程。"""
     try:
         import fcntl  # noqa: PLC0415 - 仅 POSIX
     except ImportError:  # pragma: no cover - Windows/本地
@@ -97,3 +160,14 @@ def heavy_lock(path: str = DEFAULT_LOCK_PATH) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     finally:
         handle.close()
+
+
+@contextmanager
+def heavy_lock(path: str = DEFAULT_LOCK_PATH, *, use_pg_lock: bool | None = None) -> Iterator[None]:
+    """全局重活互斥：本机 flock +（Docker 下可选）PostgreSQL 跨容器咨询锁。"""
+    with _local_heavy_lock(path):
+        if _use_pg_lock(use_pg_lock):
+            with _pg_advisory_heavy_lock():
+                yield
+        else:
+            yield

@@ -35,18 +35,17 @@ export async function POST(request: NextRequest) {
 
 export async function GET() {
   const token = await readSessionToken();
-  if (!token) {
-    return NextResponse.json({ detail: "未登录" }, { status: 401 });
-  }
-  const res = await fetch(`${apiBase()}/api/auth/me`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+  const res = await fetch(`${apiBase()}/api/auth/me`, { headers });
   const profile = await res.json().catch(() => ({}));
   if (!res.ok) {
-    await clearSessionToken();
-    return NextResponse.json(profile, { status: res.status });
+    if (token) await clearSessionToken();
+    return NextResponse.json(
+      token ? profile : { detail: "未登录" },
+      { status: res.status || 401 },
+    );
   }
-  return NextResponse.json({ ...profile, token });
+  return NextResponse.json(token ? { ...profile, token } : profile);
 }
 
 export async function DELETE() {
