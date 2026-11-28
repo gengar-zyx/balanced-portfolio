@@ -1,0 +1,36 @@
+# 直接拉取 GHCR 预构建镜像部署（无需在服务器/NAS 本地编译）：
+#   常规部署：
+#     docker compose -f compose.yaml -f compose.image.yaml pull
+#     docker compose -f compose.yaml -f compose.image.yaml up -d --no-build
+#   配合 NAS 持久化与自动备份：
+#     docker compose -f compose.yaml -f compose.nas.yaml -f compose.image.yaml pull
+#     docker compose -f compose.yaml -f compose.nas.yaml -f compose.image.yaml up -d --no-build
+#   如需固定到某个 commit 镜像版本，可在 .env 中覆盖 BP_BACKEND_IMAGE / BP_WEB_IMAGE。
+
+x-backend-image: &backend-image
+  image: ${BP_BACKEND_IMAGE:-ghcr.io/gengar-zyx/balanced-portfolio-backend:dev}
+
+services:
+  migrate:
+    <<: *backend-image
+
+  api:
+    <<: *backend-image
+
+  worker:
+    <<: *backend-image
+
+  beat:
+    <<: *backend-image
+
+  ingest:
+    <<: *backend-image
+
+  etl:
+    <<: *backend-image
+
+  feishu-bot:
+    <<: *backend-image
+
+  web:
+    image: ${BP_WEB_IMAGE:-ghcr.io/gengar-zyx/balanced-portfolio-web:dev}

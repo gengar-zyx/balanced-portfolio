@@ -1,0 +1,135 @@
+name: Dev CI & Docker Images
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: mcp-ci-test-only
+          POSTGRES_DB: bp_mcp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bp_mcp_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      BP_JWT_SECRET: ci-only-jwt-secret-not-for-production
+      BP_MCP_TEST_DSN: postgresql://postgres:mcp-ci-test-only@localhost:5432/bp_mcp_test
+      REDIS_URL: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install --upgrade pip
+      - run: pip install -r requirements.txt
+      - name: 后端测试
+        run: python -m pytest bp_api/tests -q
+      - name: 行情 CLI 冒烟
+        run: python -m bp_ingest --help
+      - name: FastAPI 应用导入冒烟
+        run: python -c "from bp_api.main import app; print(f'{len(app.routes)} routes')"
+
+  frontend-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - name: 类型检查
+        run: npm run typecheck
+      - name: 前端单元测试
+        run: npm test
+      - name: 生产构建
+        run: npm run build
+
+  docker:
+    name: Build & Push (${{ matrix.target }})
+    needs: [backend-test, frontend-test]
+    if: github.repository == 'gengar-zyx/balanced-portfolio'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: backend
+            image: balanced-portfolio-backend
+          - target: web
+            image: balanced-portfolio-web
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=dev
+            type=sha,prefix=sha-
+
+      - name: Build and push ${{ matrix.target }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BP_API_BASE=http://api:8000
+            BP_SITE_URL=${{ vars.BP_SITE_URL }}
+          cache-from: type=gha,scope=${{ matrix.target }}-dev
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}-dev

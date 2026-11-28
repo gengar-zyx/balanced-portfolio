@@ -18,7 +18,7 @@ services:
 
   backup:
     profiles: ["backup"]
-    image: ${BP_DB_IMAGE:-docker.m.daocloud.io/timescale/timescaledb:latest-pg18}
+    image: ${BP_DB_IMAGE:-timescale/timescaledb:latest-pg18}
     env_file: .env
     environment:
       TZ: ${TZ:-Asia/Shanghai}

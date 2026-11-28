@@ -1,4 +1,4 @@
-FROM docker.m.daocloud.io/library/python:3.13-slim AS backend-builder
+FROM python:3.13-slim AS backend-builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
@@ -8,7 +8,7 @@ ENV PATH="/opt/venv/bin:${PATH}"
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-FROM docker.m.daocloud.io/library/python:3.13-slim AS backend
+FROM python:3.13-slim AS backend
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:${PATH}" TZ=Asia/Shanghai
 WORKDIR /app
@@ -20,7 +20,7 @@ COPY bp_etl bp_etl
 COPY ddl ddl
 COPY scripts scripts
 
-FROM docker.m.daocloud.io/library/node:22-bookworm-slim AS web-build
+FROM node:22-bookworm-slim AS web-build
 WORKDIR /app/web
 ARG BP_API_BASE=http://api:8000
 ARG BP_SITE_URL
@@ -30,7 +30,7 @@ RUN npm ci --legacy-peer-deps
 COPY web/ ./
 RUN npm run build
 
-FROM docker.m.daocloud.io/library/node:22-bookworm-slim AS web
+FROM node:22-bookworm-slim AS web
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000 TZ=Asia/Shanghai
 WORKDIR /app/web
 COPY --from=web-build /app/web/.next/standalone ./

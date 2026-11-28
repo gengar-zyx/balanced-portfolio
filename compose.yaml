@@ -39,7 +39,7 @@ x-backend: &backend
 
 services:
   db:
-    image: ${BP_DB_IMAGE:-docker.m.daocloud.io/timescale/timescaledb:latest-pg18}
+    image: ${BP_DB_IMAGE:-timescale/timescaledb:latest-pg18}
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       POSTGRES_DB: ${PGDATABASE}
@@ -59,7 +59,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: docker.m.daocloud.io/library/redis:8-alpine
+    image: ${BP_REDIS_IMAGE:-redis:8-alpine}
     command: ["redis-server", "--appendonly", "yes"]
     environment:
       TZ: ${TZ:-Asia/Shanghai}
