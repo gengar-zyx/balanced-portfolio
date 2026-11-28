@@ -55,6 +55,9 @@ def database(monkeypatch):
         # Migration is safe on an already initialized schema as well.
         conn.commit()
         conn.execute((ROOT / 'ddl/33_mcp_access.sql').read_text())
+        # The baseline predates the price-adjustment columns read by backtests.
+        for migration in ('51_quote_adjust_dimension.sql', '53_quote_adjust_pk.sql'):
+            conn.execute((ROOT / 'ddl' / migration).read_text())
         conn.execute("INSERT INTO bp_user(email,password_hash,portfolio_limit) VALUES ('agent-a@test.invalid','x',100),('agent-b@test.invalid','x',100)")
         conn.commit()
     monkeypatch.setattr(db, 'get_conn', get_conn)

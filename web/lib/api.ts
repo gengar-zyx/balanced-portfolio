@@ -405,6 +405,7 @@ export interface PortfolioInfo {
   rebalance_band?: number;
   max_weight?: number | null;
   is_demo: boolean;
+  display_order?: number | null;
   owner_user_id?: number | null;
   risk_free_rate?: number;
   fee_rate?: number;

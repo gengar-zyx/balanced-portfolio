@@ -734,7 +734,7 @@ def list_portfolios(conn: psycopg.Connection, user_id: Optional[int] = None, is_
         "p.last_run_params, "
         "(SELECT coalesce(jsonb_agg(jsonb_build_array(a.symbol, a.source, a.quadrant) "
         "ORDER BY a.symbol, a.source, a.quadrant), '[]'::jsonb) "
-        "FROM bp_portfolio_asset a WHERE a.portfolio_id = p.portfolio_id) AS assets"
+        "FROM bp_portfolio_asset a WHERE a.portfolio_id = p.portfolio_id) AS assets, p.display_order"
     )
     with conn.cursor() as cur:
         if is_admin:
@@ -767,7 +767,7 @@ def list_portfolios(conn: psycopg.Connection, user_id: Optional[int] = None, is_
                           (SELECT coalesce(jsonb_agg(jsonb_build_array(a.symbol, a.source, a.quadrant)
                                                     ORDER BY a.symbol, a.source, a.quadrant), '[]'::jsonb)
                            FROM bp_portfolio_asset a
-                           WHERE a.portfolio_id = bp_portfolio.portfolio_id) AS assets
+                           WHERE a.portfolio_id = bp_portfolio.portfolio_id) AS assets, display_order
                    FROM bp_portfolio
                    WHERE is_demo = TRUE
                    ORDER BY display_order NULLS LAST, portfolio_id DESC"""
@@ -790,6 +790,7 @@ def list_portfolios(conn: psycopg.Connection, user_id: Optional[int] = None, is_
                 "start_date": r[4], "effective_start_date": r[5], "is_demo": r[6],
                 "status": r[7], "owner_user_id": r[8],
                 "params_stale": is_params_stale(current_canonical, r[17]),
+                "display_order": r[19],
             })
         return out
 

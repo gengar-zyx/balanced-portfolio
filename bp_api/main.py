@@ -452,7 +452,7 @@ def update_portfolio_meta(
     - 其余字段有变化时更新定义与资产, 不改 status、不派发回测;
     - 组合 running 且有回测字段变化 → 409。
     """
-    _validate_portfolio_payload(payload)
+    portfolio_service.validate_payload(payload)
     with db.get_conn() as conn:
         try:
             st = repo.get_portfolio_status(conn, portfolio_id)
@@ -726,7 +726,7 @@ def recompute_all_portfolios(
         for pid in pids:
             try:
                 # 与单组合 recompute 端点相同的入队方式: 幂等(已有活动任务则复用), 置 running
-                task_id = _enqueue_backtest(conn, pid, user.user_id)
+                task_id = portfolio_service.enqueue_backtest(conn, pid, user.user_id)
                 conn.commit()
             except Exception:  # noqa: BLE001
                 logger.exception("recompute-all 入队失败 portfolio_id=%s", pid)

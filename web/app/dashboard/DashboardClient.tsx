@@ -353,16 +353,15 @@ function DashboardInner({
       .finally(() => setSwitching(false));
   };
 
-  // /dashboard 无 id 时，后端固定读取 portfolio_id 最小的 Demo；错误响应本身不带 id，
-  // 因此从同一份可见组合列表还原当前组合，才能在整页错误态提供可操作的恢复入口。
+  // 无 id 时，使用和 API 默认 Demo 相同的展示顺序及 ID 排序。
   const currentErrorPortfolio = pidNum != null
     ? portfolios.find((p) => p.portfolio_id === pidNum)
     : portfolios
         .filter((p) => p.is_demo)
-        .reduce<PortfolioInfo | undefined>(
-          (oldest, p) => !oldest || p.portfolio_id < oldest.portfolio_id ? p : oldest,
-          undefined,
-        );
+        .sort((a, b) =>
+          (a.display_order ?? Number.MAX_SAFE_INTEGER) - (b.display_order ?? Number.MAX_SAFE_INTEGER)
+          || a.portfolio_id - b.portfolio_id,
+        )[0];
   const canRecomputeErrorPortfolio = !!currentErrorPortfolio && (
     isSuperAdmin || (
       userId != null
@@ -380,7 +379,8 @@ function DashboardInner({
       onRefresh={reloadResult}
     />
   );
-  if (error) return (
+  if (error)
+    return (
       <div className="max-w-3xl mx-auto p-12 text-center space-y-4">
         <p className="text-destructive">{idParam ? "回测失败" : "加载失败"}：{error}</p>
         <p className="text-sm text-muted-foreground">

@@ -22,6 +22,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql
       - ./ddl/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./ddl/init-docker.sh:/docker-entrypoint-initdb.d/002-migrations.sh:ro
+      - ./ddl:/opt/balanced-portfolio/ddl:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PGUSER} -d ${PGDATABASE}"]
       interval: 5s
