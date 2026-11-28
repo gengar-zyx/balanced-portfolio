@@ -120,6 +120,14 @@ pm2 logs bp-beat --lines 100 --nostream
 
 生产环境应设置 `BP_TASK_MODE=celery`。`bp-worker` 执行组合回测、OTC 定价等任务；`bp-beat` 定期检查可以推进到最新行情日的组合。
 
+自动更新先提交数据库中的任务及组合状态，再投递 Celery；投递不可用时使用本地回测兜底。
+巡检会复用超过 10 分钟仍为 `queued` 的 `daily_update` 任务 ID 重新投递，以恢复进程中断或消息丢失。
+它不会重新执行 `running` 的任务或手动回测。不要通过直接改组合状态为 `done` 来解除卡住状态。
+部署修复后，可调用管理员接口 `POST /api/admin/portfolios/enqueue-ready` 立即执行同样的巡检，或等待下一次 20 分钟巡检。
+
+通知仍只针对自动更新最终数据日的调仓信号；追赶多日数据不会补发中间日期的历史调仓。
+飞书命令的错误卡片需使用 JSON 2.0 支持的文本组件，回复快照使用 JSONB 参数以保证失败状态和重试时间能正常保存。
+
 如启用飞书调仓通知，在所有 `bp-worker`/`bp-beat` 进程可见的环境中设置 `BP_FEISHU_APP_ID`、`BP_FEISHU_APP_SECRET` 和固定群的 `BP_FEISHU_CHAT_ID`。企业自建应用必须已发布、启用机器人能力、具备以应用身份发送消息的权限，并将机器人加入目标群。`tenant_access_token` 会在 Redis 中按有效期缓存（Redis 不可用时退回进程内缓存）；`bp-beat` 每分钟扫描通知发件箱并重试到期记录。可用以下 SQL 检查投递状态：
 
 ```sql

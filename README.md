@@ -259,6 +259,10 @@ Next.js 使用 App Router。浏览器登录时，`web/app/api/session` Route Han
 
 新增 `/mcp` Streamable HTTP 接口，支持组合回测、市场查询和 OTC 临时定价。默认关闭；启用前完成数据库迁移，并在 `/settings/agent-access` 创建专用访问令牌。详见 [MCP 接入与部署说明](docs/mcp.md)。
 
+实际持仓的 ETF 代码可通过只读工具 `search_securities(keyword, limit=100, offset=0)` 检索，覆盖新浪公开 ETF 目录，不受回测资产池限制。例如 `{"keyword":"A500ETF华夏"}` 或 `{"keyword":"512050"}`。结果包含 `symbol`（六位代码）、`exchange`、`vendor_symbol`、名称、匹配类型、`ambiguous`、目录来源和抓取时间；名称含糊或截图截断时返回多个候选，agent 应核对持仓后再选择。此接口不提供历史名称、估值价格或指数到 ETF 的自动映射；回测可用性及清洗行情范围仍通过 `list_assets` 查询，不能把指数代码当作持仓 ETF 代码。
+
+证券目录进程内缓存 6 小时，请求设有连接与读取超时。上游失败或目录结构异常时返回可重试的 `UPSTREAM_UNAVAILABLE`，不伪装成“没有该证券”，也不返回过期缓存。该工具只需 `read` 权限，不写数据库；部署新版 API 后，MCP 客户端刷新工具列表即可使用。
+
 ## 常用命令
 
 ```bash

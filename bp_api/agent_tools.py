@@ -205,12 +205,16 @@ def get_capabilities() -> dict:
             'units': {'rates': 'decimal: 0.02 = 2%', 'barrier_pct': 'percent: 103 = 103%',
                       'dates': 'YYYY-MM-DD', 'asset_key': 'symbol@source'},
             'limits': {'max_page_size': 500, 'active_compute_per_user': 2, 'idempotency_hours': 24},
+            'security_discovery': {'tool': 'search_securities', 'coverage': 'exchange_listed_etfs',
+                                   'purpose': 'Look up actual ETF codes beyond the backtest asset pool; ambiguous names require confirmation.'},
             'workflow': 'list_assets → create_portfolio → get_task → get_backtest_result; get_target_allocation → compare with external actual holdings; price_otc → get_task → get_task_result'}
 
 
 @tool('read')
 def list_assets(keyword: str = '', category: str | None = None, limit: Limit = 100, offset: Offset = 0) -> dict:
-    """Discover selectable assets and actual cleaned-price date ranges. Use symbol and source together."""
+    """Discover configured selectable backtest assets and cleaned-price ranges. Use symbol and source together.
+    For actual ETF security codes outside this pool use search_securities. An index code is not an ETF code.
+    """
     with db.get_conn() as conn:
         items = repo.list_assets(conn)
         with conn.cursor() as cur:
@@ -221,6 +225,23 @@ def list_assets(keyword: str = '', category: str | None = None, limit: Limit = 1
         item['data_start'], item['data_end'] = ranges.get((item['symbol'], item['source']), (None, None))
     return page([i for i in items if (not category or i.get('category') == category)
                  and keyword.casefold() in f"{i.get('name', '')} {i['asset_key']}".casefold()], limit, offset)
+
+
+@tool('read')
+def search_securities(keyword: Annotated[str, Field(min_length=1, max_length=100)],
+                      limit: Limit = 100, offset: Offset = 0) -> dict:
+    """Find actual exchange-listed ETF symbols by code or name, including ETFs outside the backtest pool.
+    Returns exchange, vendor_symbol, name, match_type, ambiguity and directory retrieval time.
+    Use for holdings identification; never substitute index symbols or choose among ambiguous names.
+    Does not establish backtest availability, historical names, prices or index-to-ETF equivalence.
+    """
+    from . import securities
+    if not securities.normalize(keyword):
+        raise ToolError('INVALID_ARGUMENT', '证券名称或代码不能为空')
+    try:
+        return securities.search(keyword, limit, offset)
+    except securities.DirectoryUnavailable:
+        raise ToolError('UPSTREAM_UNAVAILABLE', '证券目录暂不可用，请稍后重试', retryable=True) from None
 
 
 @tool('read')

@@ -74,7 +74,7 @@
 | 业务 | 工具 |
 | --- | --- |
 | 能力发现 | `get_capabilities` |
-| 资产 | `list_assets` |
+| 资产与实际 ETF 代码检索 | `list_assets`, `search_securities` |
 | 组合 | `list_portfolios`, `get_portfolio`, `create_portfolio`, `update_portfolio`, `copy_portfolio`, `run_backtest` |
 | 回测结果与目标配置 | `get_backtest_result`, `get_target_allocation` |
 | CFFEX | `get_cffex_snapshot`, `get_cffex_history`, `get_cffex_statistics` |
@@ -84,7 +84,9 @@
 | 临时定价 | `price_otc` |
 | 任务 | `get_task`, `get_task_result` |
 
-具体参数与 JSON Schema 通过 `tools/list` 获取。输入拒绝未知工具参数。资产标识始终为 `symbol@source`；利率、收益率及波动率使用小数（`0.02 = 2%`），OTC `*_pct` 障碍字段使用百分数（`103 = 103%`）。
+具体参数与 JSON Schema 通过 `tools/list` 获取。输入拒绝未知工具参数。回测资产标识为 `symbol@source`；证券目录返回六位 `symbol`、`exchange` 和带交易所前缀的 `vendor_symbol`。利率、收益率及波动率使用小数（`0.02 = 2%`），OTC `*_pct` 障碍字段使用百分数（`103 = 103%`）。
+
+`list_assets` 只覆盖已配置且可选择的回测资产。核对实际持仓时，使用 `search_securities(keyword, limit=100, offset=0)` 查询新浪公开 ETF 目录，例如 `{"keyword":"A500ETF华夏"}`、`{"keyword":"512050"}`。工具需要 `read` 权限，不访问或修改数据库；返回匹配类型、`ambiguous`、来源与目录抓取时间。截断名称可能对应多个候选，不能自动选择；指数代码不能代替 ETF 代码。目录不承诺历史名称、回测可用性或清洗行情，也不返回估值价格。目录缓存 6 小时，上游失败返回可重试的 `UPSTREAM_UNAVAILABLE`，不使用过期缓存。部署新版 API 后刷新 MCP 工具列表即可发现新工具，无需数据库迁移。
 
 `get_capabilities` 返回支持的优化方法、基准、象限、OTC 产品/引擎组合和加密货币筛选键。MCP 不开放尚未实际实现的 PDE；雪球和凤凰使用 MC，障碍和气囊可选 MC、analytic、quad。MCP 定价保留现有路径数、随机种子等默认值，计算步数限制为每年 1–366，合约期限最多 30 年。
 

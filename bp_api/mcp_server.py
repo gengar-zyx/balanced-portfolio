@@ -87,6 +87,8 @@ def create_mcp():
         'Use get_capabilities to discover supported parameters. Read portfolio configuration before a full update. '
         'Writes require a stable request_id: retry with identical arguments. Computations return task_id; '
         'poll get_task at least 2 seconds apart, then request results. All rates are decimals except *_pct fields. '
+        'For actual ETF codes use search_securities; list_assets only covers the configured backtest pool. '
+        'Never infer an ETF code from an index code or select an ambiguous security without evidence. '
         'Access is restricted to your objects and public examples, regardless of administrator role.'))
 
     @server.list_tools()
@@ -95,7 +97,8 @@ def create_mcp():
         return [types.Tool(name=d.name, description=d.description, inputSchema=d.model.model_json_schema(),
                            outputSchema=agent_tools.ToolOutput.model_json_schema(),
                            annotations=types.ToolAnnotations(readOnlyHint=d.scopes == frozenset({'read'}),
-                                                            destructiveHint=False, idempotentHint=True, openWorldHint=False))
+                                                            destructiveHint=False, idempotentHint=True,
+                                                            openWorldHint=d.name == 'search_securities'))
                 for d in agent_tools.TOOLS.values() if d.scopes.issubset(agent.scopes)]
 
     @server.call_tool(validate_input=False)

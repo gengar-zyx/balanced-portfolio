@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psycopg
 import requests
-from psycopg.types.json import Json
+from psycopg.types.json import Jsonb
 
 from . import db, feishu_cards, notifications, repositories as repo, tasking
 
@@ -221,7 +221,15 @@ def build_position_card(payload: dict) -> dict:
             template="red",
             elements=[
                 {"tag": "div", "text": {"tag": "lark_md", "content": _escape_lark_md(payload.get("message", "未知错误"))}},
-                {"tag": "note", "elements": [{"tag": "plain_text", "content": "用法：/position [组合ID或完整名称]"}]},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": "用法：/position [组合ID或完整名称]",
+                        "text_size": "notation",
+                        "text_color": "grey",
+                    },
+                },
             ],
         )
 
@@ -330,7 +338,7 @@ def _mark_sent(command_event_id: int, payload: dict) -> None:
                    SET status='sent', response_payload=%s, replied_at=now(), locked_at=NULL,
                        last_error=NULL, updated_at=now()
                    WHERE command_event_id=%s""",
-                (Json(payload), command_event_id),
+                (Jsonb(payload), command_event_id),
             )
         conn.commit()
 
@@ -346,7 +354,7 @@ def _mark_failed(command_event_id: int, attempts: int, max_attempts: int, error:
                    SET status=%s, response_payload=COALESCE(%s, response_payload),
                        next_attempt_at=%s, locked_at=NULL, last_error=%s, updated_at=now()
                    WHERE command_event_id=%s""",
-                ("exhausted" if exhausted else "failed", Json(payload) if payload else None,
+                ("exhausted" if exhausted else "failed", Jsonb(payload) if payload is not None else None,
                  next_attempt, error[:2000], command_event_id),
             )
         conn.commit()
