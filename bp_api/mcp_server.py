@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -106,9 +106,11 @@ def create_mcp():
     origins = [x.strip() for x in os.getenv('BP_MCP_ALLOWED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',') if x.strip()]
     if not hosts or any(x == '*' for x in hosts + origins):
         raise RuntimeError('MCP requires explicit Host/Origin allowlists')
+    security_settings = TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                                                   allowed_hosts=hosts, allowed_origins=origins)
+    security = TransportSecurityMiddleware(security_settings)
     manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True,
-        security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=True,
-                                                     allowed_hosts=hosts, allowed_origins=origins))
+                                           security_settings=security_settings)
 
     async def endpoint(scope, receive, send):
         request = Request(scope, receive)
@@ -128,6 +130,38 @@ def create_mcp():
             log.exception('MCP authentication unavailable request_id=%s', rid)
             await JSONResponse({'error': 'Authentication unavailable', 'request_id': rid}, status_code=503)(scope, receive, send)
             return
+        if request.method == 'POST':
+            body = await request.body()
+            original_receive = receive
+            pending_body = body
+
+            async def replay_receive():
+                nonlocal pending_body
+                if pending_body is not None:
+                    message = {'type': 'http.request', 'body': pending_body, 'more_body': False}
+                    pending_body = None
+                    return message
+                return await original_receive()
+
+            receive = replay_receive
+            try:
+                message = types.JSONRPCRequest.model_validate_json(body)
+            except ValidationError:
+                message = None
+            accepts_json = any(value.strip().startswith('application/json')
+                               for value in request.headers.get('accept', '').split(','))
+            if message is not None and message.method == 'server/discover' and accepts_json:
+                # Modern clients probe before legacy initialization. SDK v1 rejects
+                # their protocol header with an unrelated ID, preventing fallback.
+                # Keep the same authentication and transport guards, then explicitly
+                # report this unsupported method using the caller's request ID.
+                response = await security.validate_request(request, is_post=True)
+                if response is None:
+                    response = JSONResponse({'jsonrpc': '2.0', 'id': message.id,
+                        'error': {'code': -32601, 'message': 'Method not found'}})
+                response.headers['Cache-Control'] = 'no-store'
+                await response(scope, receive, send)
+                return
         context = agent_tools.identity.set(agent)
         async def no_cache_send(message):
             if message['type'] == 'http.response.start':

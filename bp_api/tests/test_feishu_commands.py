@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+import os
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from bp_api import feishu_commands as commands
 from bp_api import notifications
@@ -75,7 +79,7 @@ class _QueryCursor:
             else:
                 self.rows = [(2, "投资")]
         elif "SELECT name, method, status" in sql:
-            status = "error" if self.mode == "error" else "done"
+            status = self.mode if self.mode in {"error", "running", "pending"} else "done"
             self.one = ("投资", "all_risk_parity", status, "solver failed", date(2026, 8, 25))
         elif "FROM bp_backtest_rebalance" in sql:
             if self.mode != "no_rebalance":
@@ -150,11 +154,23 @@ def test_position_card_has_dates_all_assets_total_without_dashboard():
     assert "投资\\*\\[A\\]" in elements[0]["text"]["content"]
 
 
-def test_position_error_card_uses_v2_without_chart():
-    card = commands.build_position_card({"ok": False, "title": "失败", "message": "无持仓"})
+@pytest.mark.parametrize("status", ["error", "running", "pending"])
+def test_unfinished_position_error_card_uses_supported_v2_text(status):
+    payload = commands.query_position(_Conn(_QueryCursor(status)), "2")
+    assert payload["ok"] is False
+    card = commands.build_position_card(payload)
     assert card["schema"] == "2.0"
     assert card["header"]["template"] == "red"
-    assert not any(element.get("tag") == "chart" for element in card["body"]["elements"])
+    elements = card["body"]["elements"]
+    # JSON 2.0 removed note; both the error and usage hint must use div text.
+    assert all(element["tag"] == "div" for element in elements)
+    assert elements[0]["text"]["content"] == commands._escape_lark_md(payload["message"])
+    assert elements[1]["text"] == {
+        "tag": "plain_text",
+        "content": "用法：/position [组合ID或完整名称]",
+        "text_size": "notation",
+        "text_color": "grey",
+    }
 
 
 class _Response:
@@ -235,3 +251,83 @@ def test_dispatch_failure_is_persisted_without_raising(monkeypatch):
     result = commands.dispatch_pending(command_event_id=9, limit=1)
     assert result == {"sent": 0, "failed": 1, "disabled": False}
     mark_failed.assert_called_once()
+
+
+@pytest.fixture
+def command_database(monkeypatch):
+    """Run the real JSONB update SQL against a disposable PostgreSQL database."""
+    dsn = os.getenv("BP_FEISHU_TEST_DSN")
+    if not dsn:
+        pytest.skip("BP_FEISHU_TEST_DSN not set; requires disposable PostgreSQL")
+    with psycopg.connect(dsn) as conn:
+        # A session-local table shadows the application table and is removed on close.
+        conn.execute("""CREATE TEMP TABLE bp_feishu_command_event (
+            command_event_id BIGINT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'sending',
+            response_payload JSONB,
+            next_attempt_at TIMESTAMPTZ,
+            locked_at TIMESTAMPTZ DEFAULT now(),
+            replied_at TIMESTAMPTZ,
+            last_error TEXT,
+            updated_at TIMESTAMPTZ DEFAULT now()
+        )""")
+        conn.commit()
+
+        @contextmanager
+        def get_conn():
+            yield conn
+
+        monkeypatch.setattr(commands.db, "get_conn", get_conn)
+        yield conn
+
+
+@pytest.mark.parametrize("attempts,expected_status", [(1, "failed"), (5, "exhausted")])
+@pytest.mark.parametrize("snapshot", [None, {}, {"result": {"ok": False}, "card": {"schema": "2.0"}}])
+def test_mark_failed_persists_jsonb_and_releases_lease(command_database, attempts, expected_status, snapshot):
+    conn = command_database
+    previous_snapshot = {"previous": True}
+    conn.execute(
+        "INSERT INTO bp_feishu_command_event (command_event_id, response_payload) VALUES (9, %s)",
+        (Jsonb(previous_snapshot),),
+    )
+    conn.commit()
+    before = datetime.now(timezone.utc)
+
+    commands._mark_failed(9, attempts, 5, "飞书回复失败 code=230099", snapshot)
+
+    status, stored, locked_at, error, retry_at = conn.execute(
+        """SELECT status, response_payload, locked_at, last_error, next_attempt_at
+           FROM bp_feishu_command_event WHERE command_event_id=9"""
+    ).fetchone()
+    assert status == expected_status
+    assert stored == (previous_snapshot if snapshot is None else snapshot)
+    assert locked_at is None
+    assert error == "飞书回复失败 code=230099"
+    assert retry_at > before
+
+
+def test_dispatch_failure_persists_real_jsonb_snapshot(command_database, monkeypatch):
+    conn = command_database
+    conn.execute("INSERT INTO bp_feishu_command_event (command_event_id) VALUES (9)")
+    conn.commit()
+    monkeypatch.setattr(commands, "load_command_config", lambda: commands.FeishuCommandConfig(True, 5))
+    monkeypatch.setattr(commands.notifications, "load_feishu_config", _feishu_config)
+    monkeypatch.setattr(commands, "_claim_one", lambda *_args: {
+        "command_event_id": 9, "message_id": "om-9", "argument": "2", "attempts": 1,
+    })
+    payload = {"ok": False, "title": "暂无当前持仓", "message": "组合正在计算，请稍后重试。"}
+    monkeypatch.setattr(commands, "query_position", lambda *_args: payload)
+    monkeypatch.setattr(commands, "reply_feishu", MagicMock(side_effect=ConnectionError("offline")))
+
+    result = commands.dispatch_pending(command_event_id=9, limit=1)
+
+    assert result == {"sent": 0, "failed": 1, "disabled": False}
+    status, snapshot, locked_at, error = conn.execute(
+        """SELECT status, response_payload, locked_at, last_error
+           FROM bp_feishu_command_event WHERE command_event_id=9"""
+    ).fetchone()
+    assert status == "failed"
+    assert snapshot["result"] == payload
+    assert snapshot["card"]["schema"] == "2.0"
+    assert locked_at is None
+    assert error == "offline"
