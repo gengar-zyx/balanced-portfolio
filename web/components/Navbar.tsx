@@ -31,6 +31,7 @@ function isActiveLink(pathname: string, href: string) {
     pathname === href
     || (href === "/dashboard" && pathname.startsWith("/dashboard"))
     || (href === "/otc-derivatives-pricing" && (pathname === "/otc-derivatives-pricing" || pathname === "/otc-pricing"))
+    || (href.startsWith("/admin/") && pathname.startsWith(href))
   );
 }
 
@@ -66,6 +67,7 @@ export function Navbar() {
       { href: "/admin/assets" as const, label: "资产管理" },
     ] : []),
     ...(isSuperAdmin ? [
+      { href: "/admin/tasks" as const, label: "后台任务" },
       { href: "/admin/users" as const, label: "用户管理" },
     ] : []),
   ];

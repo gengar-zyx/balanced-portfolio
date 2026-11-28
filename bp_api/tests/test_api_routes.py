@@ -29,6 +29,10 @@ def test_admin_user_routes_registered():
     assert "DELETE" in _route_methods("/api/admin/users/{email}")
 
 
+def test_admin_tasks_route_registered():
+    assert "GET" in _route_methods("/api/admin/tasks")
+
+
 def test_portfolio_meta_route_accepts_full_payload():
     """Task 5: PATCH /meta 扩展为免重算全字段保存, 请求模型须为 UpdatePortfolioIn。"""
     import inspect

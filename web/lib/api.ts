@@ -565,6 +565,96 @@ export interface AdminUser {
   can_manage_assets?: boolean;
 }
 
+export interface AdminTaskSummary {
+  queued: number;
+  running: number;
+  active: number;
+  success_24h: number;
+  failed_24h: number;
+  total: number;
+  active_by_type: Record<string, number>;
+}
+
+export interface AdminTaskItem {
+  task_id: string;
+  celery_id: string | null;
+  task_type: string;
+  status: "queued" | "running" | "success" | "failed" | "cancelled";
+  portfolio_id: number | null;
+  portfolio_name: string | null;
+  portfolio_is_demo: boolean | null;
+  owner_user_id: number | null;
+  owner_email: string | null;
+  initiated_via: string | null;
+  execution_owner: string | null;
+  progress_current: number;
+  progress_total: number;
+  progress_pct: number;
+  progress_message: string | null;
+  result_summary: Record<string, unknown>;
+  error: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+  duration_ms: number | null;
+}
+
+export interface AdminEtlDatasetItem {
+  dataset: string;
+  coverage_kind?: string | null;
+  latest_trading_date: string | null;
+  last_success_date: string | null;
+  ready: boolean;
+  backlog: number;
+  coverage?: { covered: number; total: number } | null;
+  last_run?: {
+    run_id: number;
+    trade_date: string | null;
+    wave: number;
+    status: string;
+    achieved_coverage: number | null;
+    finished_at: string | null;
+  } | null;
+  state_updated_at?: string | null;
+}
+
+export interface AdminEtlRunItem {
+  run_id: number;
+  dataset: string;
+  trade_date: string | null;
+  wave: number;
+  status: "running" | "ok" | "catching_up" | "error" | string;
+  target_coverage: number | null;
+  achieved_coverage: number | null;
+  rows_written: number;
+  errors: number;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+}
+
+export interface AdminEtlProgress {
+  available: boolean;
+  latest_trading_date: string | null;
+  running_count: number;
+  catching_up_count: number;
+  backlog_total: number;
+  datasets: AdminEtlDatasetItem[];
+  runs: AdminEtlRunItem[];
+}
+
+export interface AdminTasksResponse {
+  summary: AdminTaskSummary;
+  tasks: AdminTaskItem[];
+  filtered_total: number;
+  limit: number;
+  offset: number;
+  etl: AdminEtlProgress;
+  task_mode: string;
+  generated_at: string;
+}
+
 export interface DataSource {
   code: string;
   description: string;
@@ -978,6 +1068,30 @@ export const api = {
     req<{ queued: number; portfolios: Array<{ portfolio_id: number; task_id: string; target_trade_date: string }> }>(
       "/api/admin/portfolios/enqueue-ready",
       { method: "POST" },
+    ),
+  listAdminTasks: (params?: {
+    status?: string;
+    task_type?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+    etl_limit?: number;
+  }) =>
+    req<AdminTasksResponse>(
+      `/api/admin/tasks${q({
+        status: params?.status,
+        task_type: params?.task_type,
+        q: params?.q,
+        limit: params?.limit != null ? String(params.limit) : undefined,
+        offset: params?.offset != null ? String(params.offset) : undefined,
+        etl_limit: params?.etl_limit != null ? String(params.etl_limit) : undefined,
+      })}`,
+      { cache: "no-store" },
+    ),
+  replayEtlDataset: (dataset: string, opts?: { date?: string; adjust?: string }) =>
+    req<{ data: { accepted: boolean; dataset: string } | null; error?: { code: string; message: string } | null }>(
+      "/api/admin/data-health/replay",
+      { method: "POST", body: JSON.stringify({ dataset, ...(opts ?? {}) }) },
     ),
   saveAdminAsset: (input: {
     symbol: string; source: string; name: string; category?: string | null; start_date?: string | null; is_deleted?: number; adjust?: string | null;
