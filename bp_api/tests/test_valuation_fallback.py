@@ -551,6 +551,7 @@ def test_run_csindex_fallback_writes_valuation_and_quotes(monkeypatch):
     conn = connect_mig_test()
     code = FALLBACK_TEST_CODE
     _patch_fallback_code(monkeypatch, code)
+    monkeypatch.setattr(ingest, "_bond10_by_dates", lambda *_: {})
     try:
         as_of = date(2026, 11, 27)
         quote_rows = _fallback_quotes(code, date(2026, 11, 25), 3)
@@ -568,22 +569,24 @@ def test_run_csindex_fallback_writes_valuation_and_quotes(monkeypatch):
         # 不 commit：断言后 rollback，所有数据只存在于本测试事务
         assert errors == []
         assert summary["valuation_rows"] == 3
-        assert summary["series_rows"] >= 12
+        assert summary["series_rows"] == 9  # PE1 and two dividend yields per day
         assert summary["quote_rows"] == 3
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT pe_ttm, pb, calc_src, is_primary, raw"
+                "SELECT pe_ttm, pe_static, pb, calc_src, is_primary, raw"
                 " FROM bp_index_valuation_daily WHERE index_code = %s"
                 " ORDER BY trade_date",
                 (code,),
             )
             daily = cur.fetchall()
             assert len(daily) == 3
-            assert float(daily[-1][0]) == pytest.approx(20.0)
-            assert daily[-1][1] is None  # PB 不可得
-            assert daily[-1][2] == "csindex_value"
-            assert daily[-1][3] is True
-            assert daily[-1][4]["pb_available"] is False
+            pe_ttm, pe_static, pb, calc_src, primary, raw = daily[-1]
+            assert float(pe_ttm) == pytest.approx(18.0)
+            assert pe_static is None and pb is None
+            assert calc_src == "csindex_value"
+            assert primary is True
+            assert raw["pe2_calc_share"] == pytest.approx(20.0)
+            assert raw["pb_available"] is False
             cur.execute(
                 "SELECT count(*) FROM bp_index_quote_daily"
                 " WHERE symbol = %s AND source = 'csindex_perf'",
@@ -713,7 +716,7 @@ def test_run_valuation_ingest_wires_fallback_and_snapshot(monkeypatch):
             rows = cur.fetchall()
         assert {row[0] for row in rows} == {test_code, fallback_code}
         fallback_row = next(row for row in rows if row[0] == fallback_code)
-        assert fallback_row[1] == pytest.approx(18.0)  # 2026-11-27 的 pe_ttm（PE1 总股本口径）
+        assert float(fallback_row[1]) == pytest.approx(17.0)  # 2026-11-27 的 pe_ttm（PE1 总股本口径）
         assert fallback_row[2] == "csindex_value"
     finally:
         conn.rollback()

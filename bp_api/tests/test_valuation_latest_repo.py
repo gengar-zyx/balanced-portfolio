@@ -565,13 +565,16 @@ def test_get_valuation_latest_list_missing_window_percentile_is_none():
     ]
     conn = _ListConn(rows, _LIST_COLUMNS)
 
-    by_window = {
-        row["window"]: row
+    by_index = {
+        row["index_code"]: row
         for row in repo.get_valuation_latest_list(conn, window="3y")
     }
-    assert len(by_window) == 2
-    assert by_window["3y"]["pe_percentile"] is None  # 3y 缺失，不得用 5y 的 99
-    assert by_window["3y"]["pb_percentile"] == pytest.approx(44.0)
+    assert set(by_index) == {"T80P1", "T80P2"}
+    assert all(row["window"] == "3y" for row in by_index.values())
+    assert by_index["T80P1"]["pe_percentile"] is None  # 3y 缺失，不得用 5y 的 99
+    assert by_index["T80P1"]["pb_percentile"] == pytest.approx(44.0)
+    assert by_index["T80P2"]["pe_percentile"] is None
+    assert by_index["T80P2"]["pb_percentile"] is None
 
     rows_5y = repo.get_valuation_latest_list(conn, window="5y")
     first_5y = next(row for row in rows_5y if row["index_code"] == "T80P1")
