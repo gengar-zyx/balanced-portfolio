@@ -398,3 +398,46 @@ def test_daily_data_audit_task_triggers_feishu_alert_on_errors(monkeypatch):
     assert result["warnings"] == 1
     assert len(alerted) == 1
     assert str(alerted[0]) == "2026-11-28"
+
+
+# ---------------------------------------------------------------------------
+# 6. Celery visibility_timeout 与 ingest_all 防重投幂等守卫
+# ---------------------------------------------------------------------------
+def test_celery_visibility_timeout_exceeds_one_hour():
+    from bp_api.workers.celery_app import celery_app
+
+    opts = celery_app.conf.broker_transport_options or {}
+    assert int(opts.get("visibility_timeout", 0)) >= 21600
+
+
+def test_ingest_all_job_skips_duplicate_redelivery(monkeypatch):
+    import bp_ingest.http_session
+    import bp_ingest.ingest
+    import bp_ingest.sources
+
+    monkeypatch.setattr(jobs, "load_settings", lambda: object())
+    monkeypatch.setattr(jobs.db, "init_pool", lambda _s: None)
+    monkeypatch.setattr(bp_ingest.http_session, "install_hardened_session", lambda: None)
+    monkeypatch.setattr(bp_ingest.sources, "prewarm_em_code_maps", lambda: None)
+
+    @contextmanager
+    def _fake_conn():
+        class _C:
+            def commit(self):
+                pass
+
+        yield _C()
+
+    monkeypatch.setattr(jobs.db, "get_conn", _fake_conn)
+    monkeypatch.setattr(jobs.tasking, "claim_compute_task", lambda *_args, **_kwargs: False)
+
+    called = {"ingest_run": 0}
+    monkeypatch.setattr(
+        bp_ingest.ingest,
+        "run",
+        lambda *_args, **_kwargs: called.__setitem__("ingest_run", called["ingest_run"] + 1),
+    )
+
+    res = jobs.run_ingest_all_job.run("4376e777-32cc-448b-be5c-b53b0ccf5f7a")
+    assert res == {"task_id": "4376e777-32cc-448b-be5c-b53b0ccf5f7a", "duplicate": True}
+    assert called["ingest_run"] == 0

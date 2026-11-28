@@ -83,12 +83,27 @@ if _env_flag("BP_ENABLE_MVI_SCHEDULE", False):
     }
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
 celery_app.conf.update(
     enable_utc=True,
     timezone="Asia/Shanghai",
     task_track_started=True,
     worker_prefetch_multiplier=1,
     task_acks_late=True,
+    # Redis broker 默认 visibility_timeout 仅 3600s；全量拉取首次建库可能超过 1h，
+    # 若不调大，task_acks_late=True 会导致 Redis 误判 worker 宕机并重复投递同一任务。
+    broker_transport_options={
+        "visibility_timeout": max(3600, _env_int("BP_CELERY_VISIBILITY_TIMEOUT", 21600)),
+    },
     broker_connection_retry_on_startup=True,
     result_expires=86400,
     # 每 20 分钟巡检: 刷新资产状态 + 排队就绪组合的 T-1 自动更新。

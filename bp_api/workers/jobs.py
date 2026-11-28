@@ -73,7 +73,14 @@ def run_ingest_all_job(self, task_id: str) -> dict:
         prewarm_em_code_maps()
 
         with db.get_conn() as conn:
-            tasking.mark_running(conn, task_id, "步骤 1/3：拉取全量增量行情")
+            if not tasking.claim_compute_task(
+                conn,
+                task_id,
+                "步骤 1/3：拉取全量增量行情",
+                executor="celery",
+            ):
+                logger.info("Celery 全量拉取重复投递已跳过 task_id=%s", task_id)
+                return {"task_id": task_id, "duplicate": True}
             conn.commit()
         app_cfg = load_ingest_config()
         results = bp_ingest_run.run(app_cfg, symbols=None, refresh_clean=True)
