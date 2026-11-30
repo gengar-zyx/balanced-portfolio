@@ -186,6 +186,27 @@ def test_fund_nav_runner_rank_plus_gap_fill(monkeypatch: pytest.MonkeyPatch) -> 
     assert {"000001", "000002", "000003"} <= codes
 
 
+def test_fund_nav_runner_skips_prefixed_etf_codes_in_universe_and_lsjz(monkeypatch: pytest.MonkeyPatch) -> None:
+    """bp_fund_master 含 SH/SZ 场内 ETF 代码时，不得向 em_lsjz 发无效补缺请求。"""
+    from bp_etl.datasets import fund_nav as fund_nav_mod
+
+    assert "^[0-9]{6}$" in fund_nav_mod.UNIVERSE_SQL
+    lsjz_called: list[str] = []
+
+    monkeypatch.setattr(
+        em,
+        "fetch_rankhandler",
+        lambda channel, page=1, **kw: ([NavRow("000001", D2, 1.1, None, "em_rankhandler")], 1),
+    )
+    monkeypatch.setattr(
+        em,
+        "fetch_lsjz",
+        lambda channel, code, **kw: lsjz_called.append(code) or [],
+    )
+    FundNavRunner().fetch("nav", ["SH563320", "SZ159283", "000002"], D2, FakeManager())
+    assert lsjz_called == ["000002"]
+
+
 def test_cli_parser_run_args() -> None:
     parser = build_parser()
     args = parser.parse_args(["run", "--dataset", "a_stock", "--adjust", "hfq", "--waves", "2", "--json"])

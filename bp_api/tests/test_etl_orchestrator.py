@@ -325,3 +325,68 @@ def test_run_backlog_clears_stale_entries_without_fetch(monkeypatch: pytest.Monk
     orch.run_backlog(now=now)
     assert called == [], "达标的历史 backlog 不应再发起抓取波次"
     assert cleared, "应清理达标 backlog"
+
+
+def test_run_wave_skips_empty_universe_for_bar_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """主表为空（如 etf/hk_stock 未初始化）时跳过波次，不写入 0% catching_up 记录。"""
+    rec = _patch(monkeypatch)
+    runner = FakeRunner(REGISTRY["etf"], [], {})
+    conn = FakeConn(fetchone_queue=[None])
+    now = datetime(2026, 11, 23, 16, 0, tzinfo=CN)
+    orch = _orchestrator(conn, runner, now=now)
+
+    result = orch.run_wave("etf", "bfq", trade_date=D2, now=now)
+    assert result.skipped is True
+    assert result.skip_reason == "empty_universe"
+    assert runner.fetch_calls == []
+    assert [name for name, _ in rec.calls] == []
+
+
+def test_run_wave_fund_nav_uses_full_table_coverage_when_master_smaller_than_expected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fund_nav 分母取全表上一交易日（如 19957）而 bp_fund_master 缺场外基金时，分子按全表统计避免恒算 0%。"""
+    from bp_etl.adapters.base import NavRow
+
+    rec = _patch(monkeypatch)
+    monkeypatch.setattr(orch_mod, "write_navs", lambda conn, rows: len(rows))
+
+    class _NavRunner:
+        spec = REGISTRY["fund_nav"]
+
+        def universe(self, conn: object) -> list[str]:
+            return []
+
+        def expected_count(self, conn: object, trade_date: date) -> int:
+            return 100
+
+        def fetch(self, adjust: str, codes: list[str], trade_date: date, channels: object) -> list:
+            return [NavRow(f"{i:06d}", D2, 1.0, 1.0, "em_rankhandler") for i in range(95)]
+
+    conn = FakeConn(fetchone_queue=[None])
+    now = datetime(2026, 11, 23, 21, 0, tzinfo=CN)
+    orch = Orchestrator(
+        _config(),
+        runners={"fund_nav": _NavRunner()},
+        conn_factory=lambda: conn,
+        channel_manager=ChannelManager(_config()),
+        now_fn=lambda: now,
+        sleep_fn=lambda seconds: None,
+    )
+    monkeypatch.setattr(orch, "_try_lock", lambda c, d: True)
+    monkeypatch.setattr(orch, "_unlock", lambda c, d: None)
+    seen_cov: dict = {}
+
+    def _fake_cov(c, spec, td, adjust, expected, codes=None):
+        seen_cov["expected"] = expected
+        seen_cov["codes"] = codes
+        return 0.95
+
+    monkeypatch.setattr(orch, "_db_coverage", _fake_cov)
+    monkeypatch.setattr(orch, "_db_present_symbols", lambda *a, **kw: set())
+
+    result = orch.run_wave("fund_nav", "nav", trade_date=D2, now=now)
+    assert result.ok is True
+    assert result.coverage == pytest.approx(0.95)
+    assert seen_cov == {"expected": 100, "codes": None}
+    assert "upsert_dataset_state" in [name for name, _ in rec.calls]

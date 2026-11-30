@@ -337,6 +337,7 @@ def run(
     app: AppConfig,
     symbols: Optional[list[str]] = None,
     refresh_clean: bool = True,
+    rescan_failed: bool = True,
 ) -> list[SyncResult]:
     """执行一轮增量更新, 返回每个标的的结果。
 
@@ -374,10 +375,10 @@ def run(
                     logger.warning("[RETRY-PENDING] %s -> %s", label, msg)
                 return SyncResult(cfg.symbol, cfg.source, "error", 0, msg)
 
-        # 首轮: 失败先不落库, 收集待重扫
+        # 首轮: rescan_failed=True 时失败先不落库, 收集待重扫; False 时直接落库并跳过二次静默重扫
         failed_idx: list[int] = []
         for i, cfg in enumerate(configs):
-            res = _process(cfg, mark_error=False)
+            res = _process(cfg, mark_error=not rescan_failed)
             results.append(res)
             if res.status == "error":
                 failed_idx.append(i)
@@ -385,7 +386,7 @@ def run(
 
         # 第二遍: 对首轮失败标的静默后重扫; 仍失败才最终记 error, 等下一轮调度。
         # 等待 30-60s(EM 封禁窗约 5min, 等够久再重扫比快速重试更易恢复)
-        if failed_idx:
+        if rescan_failed and failed_idx:
             wait = random.uniform(30, 60)
             logger.info("首轮 %d 个失败, 静默 %.1fs 后重扫", len(failed_idx), wait)
             time.sleep(wait)

@@ -13,7 +13,11 @@ from bp_etl.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
 
-UNIVERSE_SQL = "SELECT fund_code FROM bp_fund_master ORDER BY fund_code"
+UNIVERSE_SQL = (
+    "SELECT fund_code FROM bp_fund_master"
+    " WHERE fund_code ~ '^[0-9]{6}$'"
+    " ORDER BY fund_code"
+)
 
 
 class FundNavRunner:
@@ -50,7 +54,10 @@ class FundNavRunner:
                 break
             rows.extend(page_rows)
         got = {row.fund_code for row in rows if row.trade_date == trade_date}
-        missing = [code for code in codes if code not in got]
+        missing = [
+            code for code in codes
+            if code.isdigit() and len(code) == 6 and code not in got
+        ]
         if not missing:
             return rows
 

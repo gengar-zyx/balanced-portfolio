@@ -168,3 +168,18 @@ def test_universe_scope_selectable(monkeypatch) -> None:
     symbols = runner.universe(conn)
     assert symbols == ["000300"]
     assert "managed_by IS NULL" in conn.last_sql
+
+
+def test_legacy_runner_disables_inner_rescan_when_supported() -> None:
+    """bp_etl 已有波次/backlog 重试，调用 bp_ingest.run 时应传 rescan_failed=False 避免每 chunk 睡 30-60s。"""
+    seen: list[dict] = []
+
+    class _ModernIngest:
+        def run(self, app, symbols=None, refresh_clean=True, rescan_failed=True):
+            seen.append({"symbols": list(symbols or []), "rescan_failed": rescan_failed})
+            return []
+
+    conn = FakeConn([CONFIG_ROWS, []])
+    runner = LegacyIndexRunner(conn_factory=lambda: conn, ingest=_ModernIngest(), app_config=object())
+    runner.fetch("bfq", ["000300", "510300", "HSI"], D2, channels=None)  # type: ignore[arg-type]
+    assert seen == [{"symbols": ["000300", "510300", "HSI"], "rescan_failed": False}]

@@ -10,6 +10,7 @@ bp_quote_clean 与组合/回测依赖的旧行情链。策略：
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from contextlib import contextmanager
@@ -69,9 +70,9 @@ class LegacyIndexRunner:
             from bp_ingest.config import load_config  # noqa: PLC0415
 
             base = load_config()
-            # 旧链目标已有历史，增量窗口由库内 last_date 决定；把进程内睡眠降到最低，
-            # 实际限速由 orchestrator 的通道/并发控制。
-            max_retries = int(os.getenv("BP_ETL_LEGACY_MAX_RETRIES", "2") or "2")
+            # 旧链目标已有历史，增量窗口由库内 last_date 决定；把进程内睡眠和重试降到最低，
+            # 实际限速与失败重试由 orchestrator 的波次/backlog 与 relay 通道控制。
+            max_retries = int(os.getenv("BP_ETL_LEGACY_MAX_RETRIES", "1") or "1")
             self._app = replace(
                 base, request_interval=0.0, request_jitter=0.0, max_retries=max_retries
             )
@@ -193,10 +194,16 @@ class LegacyIndexRunner:
 
     def _run_chunks(self, ingest: Any, app: Any, symbols: Sequence[str]) -> list[str]:
         failed: list[str] = []
+        run_kwargs: dict[str, Any] = {"refresh_clean": False}
+        try:
+            if "rescan_failed" in inspect.signature(ingest.run).parameters:
+                run_kwargs["rescan_failed"] = False
+        except (TypeError, ValueError):
+            pass
         for start in range(0, len(symbols), self._chunk):
             chunk = list(symbols[start:start + self._chunk])
             try:
-                results = ingest.run(app, symbols=chunk, refresh_clean=False)
+                results = ingest.run(app, symbols=chunk, **run_kwargs)
             except Exception:  # noqa: BLE001 - 单 chunk 失败留待 relay 二次
                 logger.warning("legacy chunk 失败 start=%d", start, exc_info=True)
                 failed.extend(chunk)

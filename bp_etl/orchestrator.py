@@ -233,6 +233,10 @@ class Orchestrator:
                     result.ok = True
                     return result
                 codes = runner.universe(conn)
+                if not codes and spec.value_kind != "nav":
+                    result.skipped = True
+                    result.skip_reason = "empty_universe"
+                    return result
                 # 验证模式（源大面积降级时）：不再抓取，直接按库内当日覆盖判定是否追平；
                 # 用于已由回退/因子路径补齐后，让 state 正常推进（否则会永远卡在"未追平"）。
                 if (os.getenv("BP_ETL_VERIFY_ONLY") or "off").strip().lower() in ("1", "on", "true", "yes"):
@@ -338,9 +342,14 @@ class Orchestrator:
         issues: list[QualityIssue] = []
         if spec.value_kind == "nav":
             written = write_navs(conn, rows) if self._write_enabled else 0
+            if expected <= 0 and written > 0:
+                expected = written
+            # FundNavRunner.expected_count 以全表上一交易日为分母（em_rankhandler 批量抓全市场），
+            # 当 universe 为空或规模小于全市场分母时，分子也按全表统计，避免口径错配恒算 0%。
+            cov_codes = codes if (codes and expected <= len(codes)) else None
             coverage = (
                 self._db_coverage(
-                    conn, spec, trade_date, result.adjust, expected, codes=codes
+                    conn, spec, trade_date, result.adjust, expected, codes=cov_codes
                 )
                 if self._write_enabled
                 else 0.0
@@ -603,6 +612,8 @@ class Orchestrator:
                 key = (name, adjust)
                 if not outcome.ok and not outcome.skipped:
                     self._last_retry[key] = now + (outcome.next_retry_in or RETRY_INITIAL)
+                elif outcome.skip_reason == "empty_universe":
+                    self._last_retry[key] = now + RETRY_MAX
                 else:
                     self._last_retry.pop(key, None)
         return outcomes
@@ -659,10 +670,30 @@ class Orchestrator:
                             break
                         # 先按库内覆盖对账：历史缺口可能已被回退/因子路径补齐，
                         # 无需再发慢请求，直接清 backlog（避免每小时重复空跑）。
+                        date_expected = expected
+                        expected_fn = getattr(runner, "expected_count", None)
+                        if callable(expected_fn):
+                            try:
+                                date_expected = int(expected_fn(conn, trade_date, adjust) or date_expected)
+                            except TypeError:
+                                date_expected = int(expected_fn(conn, trade_date) or date_expected)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        cov_codes = (
+                            codes
+                            if (
+                                codes
+                                and (
+                                    runner.spec.value_kind != "nav"
+                                    or date_expected <= len(codes)
+                                )
+                            )
+                            else None
+                        )
                         try:
                             coverage = self._db_coverage(
-                                conn, runner.spec, trade_date, adjust, expected,
-                                codes=codes or None,
+                                conn, runner.spec, trade_date, adjust, date_expected,
+                                codes=cov_codes,
                             )
                         except Exception:  # noqa: BLE001
                             coverage = 0.0
@@ -703,7 +734,7 @@ class Orchestrator:
         while True:
             try:
                 self.run_due()
-                self.run_backlog()
+                self.run_backlog(limit=1)
             except Exception:  # noqa: BLE001 - 单轮失败不得终止常驻进程
                 logger.exception("ETL 轮次异常（继续下一轮）")
             self._sleep(POLL_SECONDS)
