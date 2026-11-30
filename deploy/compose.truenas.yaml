@@ -51,11 +51,12 @@ x-backend-env: &backend-env
   BP_JWT_EXPIRE_HOURS: "168"
   BP_CORS_ORIGINS: "http://localhost:38421,http://127.0.0.1:38421,http://192.168.1.100:38421"
 
-  # 并发与定时任务（适合 NAS 长期稳定运行；并发 2 避免全量行情拉取阻塞回测）
+  # 并发与定时任务（适合 NAS 长期稳定运行；并发 4 兼顾全量拉取/回测/秒级通知）
   BP_TASK_MODE: "celery"
-  BP_CELERY_CONCURRENCY: "2"
-  BP_BACKTEST_METHOD_WORKERS: "1"
+  BP_CELERY_CONCURRENCY: "4"
+  BP_BACKTEST_METHOD_WORKERS: "2"
   BP_INGEST_SKIP_CELERY_DUPLICATES: "1"
+  BP_INGEST_SKIP_ETL_DUPLICATES: "1"
   BP_ENABLE_DAILY_AUDIT_SCHEDULE: "true"
   BP_ENABLE_MVI_SCHEDULE: "true"
 

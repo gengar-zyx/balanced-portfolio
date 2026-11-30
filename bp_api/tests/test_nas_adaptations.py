@@ -441,3 +441,80 @@ def test_ingest_all_job_skips_duplicate_redelivery(monkeypatch):
     res = jobs.run_ingest_all_job.run("4376e777-32cc-448b-be5c-b53b0ccf5f7a")
     assert res == {"task_id": "4376e777-32cc-448b-be5c-b53b0ccf5f7a", "duplicate": True}
     assert called["ingest_run"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. bp_ingest 调度器与 bp_etl legacy_index 去重
+# ---------------------------------------------------------------------------
+def test_ingest_scheduler_skips_legacy_incremental_when_etl_on(monkeypatch):
+    from bp_ingest import scheduler as sched_mod
+
+    added_ids: list[str] = []
+    started_threads: list[str] = []
+
+    class _FakeScheduler:
+        def __init__(self, **_kwargs):
+            pass
+
+        def add_job(self, _func, *_args, **kwargs):
+            added_ids.append(kwargs["id"])
+
+        def start(self):
+            raise KeyboardInterrupt
+
+    class _FakeThread:
+        def __init__(self, *, target, name, daemon):
+            self.name = name
+
+        def start(self):
+            started_threads.append(self.name)
+
+    monkeypatch.setattr(sched_mod, "BlockingScheduler", _FakeScheduler)
+    monkeypatch.setattr(sched_mod.threading, "Thread", _FakeThread)
+    monkeypatch.setenv("BP_INGEST_SKIP_CELERY_DUPLICATES", "1")
+    monkeypatch.setenv("BP_INGEST_SKIP_ETL_DUPLICATES", "1")
+    monkeypatch.setenv("BP_ETL_MODE", "on")
+
+    app_cfg = SimpleNamespace(schedule_hours=6, cffex_sync_hours=1, crypto_sync_hours=1)
+    sched_mod.start(app_cfg)
+
+    assert "bp_incremental" not in added_ids
+    assert "bp-initial-ingest" not in started_threads
+    assert "bp_cffex_sync" in added_ids
+    assert "bp-initial-cffex" in started_threads
+    assert "bp_crypto_sync_hourly" in added_ids
+
+
+def test_ingest_scheduler_keeps_legacy_incremental_when_etl_off(monkeypatch):
+    from bp_ingest import scheduler as sched_mod
+
+    added_ids: list[str] = []
+    started_threads: list[str] = []
+
+    class _FakeScheduler:
+        def __init__(self, **_kwargs):
+            pass
+
+        def add_job(self, _func, *_args, **kwargs):
+            added_ids.append(kwargs["id"])
+
+        def start(self):
+            raise KeyboardInterrupt
+
+    class _FakeThread:
+        def __init__(self, *, target, name, daemon):
+            self.name = name
+
+        def start(self):
+            started_threads.append(self.name)
+
+    monkeypatch.setattr(sched_mod, "BlockingScheduler", _FakeScheduler)
+    monkeypatch.setattr(sched_mod.threading, "Thread", _FakeThread)
+    monkeypatch.setenv("BP_INGEST_SKIP_ETL_DUPLICATES", "1")
+    monkeypatch.setenv("BP_ETL_MODE", "off")
+
+    app_cfg = SimpleNamespace(schedule_hours=6, cffex_sync_hours=1, crypto_sync_hours=1)
+    sched_mod.start(app_cfg)
+
+    assert "bp_incremental" in added_ids
+    assert "bp-initial-ingest" in started_threads

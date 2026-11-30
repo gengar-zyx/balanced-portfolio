@@ -178,3 +178,56 @@ def test_legacy_clean_triggered_even_when_coverage_short(monkeypatch: pytest.Mon
     result = orch.run_wave("legacy_index", "hfq", trade_date=D2, now=now)
     assert result.ok is False
     assert calls, "未达标但有抓取时也应刷新旧链清洗"
+
+
+def test_legacy_clean_triggers_before_1630_for_prior_trade_date_catchup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """跨日追赶前一日 T-1（如凌晨 00:30 补拉昨日）时不应被 16:30 收盘门阻断；当日盘中仍须等待。"""
+    calls: list[object] = []
+    monkeypatch.setattr(
+        "bp_etl.cleaning_hook.refresh_legacy_clean", lambda conn: calls.append(conn) or {}
+    )
+    for name in (
+        "start_run", "finish_run", "record_issues", "record_source_health",
+        "upsert_dataset_state", "upsert_backlog", "clear_backlog",
+        "write_bars", "write_navs", "refresh_coverage",
+    ):
+        monkeypatch.setattr(orch_mod, name, lambda *a, **kw: 1)
+    runner = FakeRunner(
+        ["000300"],
+        {"hfq": [Bar(symbol="000300", trade_date=D2, open=1, high=2, low=0.5, close=1.5,
+                     volume=10, source="cn_index_em", adjust="hfq")]},
+    )
+    conn = FakeConn()
+    # 1) 当日 14:00 盘中：应跳过清洗
+    intraday = dt.datetime(2026, 11, 24, 14, 0, tzinfo=CN)
+    orch_intraday = Orchestrator(
+        _config(),
+        runners={"legacy_index": runner},
+        conn_factory=lambda: conn,
+        channel_manager=ChannelManager(_config()),
+        now_fn=lambda: intraday,
+        sleep_fn=lambda seconds: None,
+    )
+    monkeypatch.setattr(orch_intraday, "_try_lock", lambda c, d: True)
+    monkeypatch.setattr(orch_intraday, "_unlock", lambda c, d: None)
+    monkeypatch.setattr(orch_intraday, "_db_coverage", lambda *a, **kw: 1.0)
+    monkeypatch.setattr(orch_intraday, "_db_present_symbols", lambda *a, **kw: {"000300"})
+    orch_intraday.run_wave("legacy_index", "hfq", trade_date=D2, now=intraday, force=True)
+    assert calls == [], "当日 16:30 前盘中波次不应触发清洗"
+
+    # 2) 次日 00:30 补拉前一日 D2：应立即触发清洗
+    overnight = dt.datetime(2026, 11, 25, 0, 30, tzinfo=CN)
+    orch_overnight = Orchestrator(
+        _config(),
+        runners={"legacy_index": runner},
+        conn_factory=lambda: conn,
+        channel_manager=ChannelManager(_config()),
+        now_fn=lambda: overnight,
+        sleep_fn=lambda seconds: None,
+    )
+    monkeypatch.setattr(orch_overnight, "_try_lock", lambda c, d: True)
+    monkeypatch.setattr(orch_overnight, "_unlock", lambda c, d: None)
+    monkeypatch.setattr(orch_overnight, "_db_coverage", lambda *a, **kw: 1.0)
+    monkeypatch.setattr(orch_overnight, "_db_present_symbols", lambda *a, **kw: {"000300"})
+    orch_overnight.run_wave("legacy_index", "hfq", trade_date=D2, now=overnight, force=True)
+    assert len(calls) == 1, "跨日追赶已收盘交易日时应立即触发清洗"

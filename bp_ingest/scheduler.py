@@ -155,15 +155,21 @@ def start(app: AppConfig) -> None:
         "yes",
         "on",
     }
-
-    scheduler.add_job(
-        job,
-        "interval",
-        hours=app.schedule_hours,
-        id="bp_incremental",
-        max_instances=1,
-        coalesce=True,
+    skip_etl_duplicates = (
+        os.getenv("BP_INGEST_SKIP_ETL_DUPLICATES", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+        and os.getenv("BP_ETL_MODE", "off").strip().lower() == "on"
     )
+
+    if not skip_etl_duplicates:
+        scheduler.add_job(
+            job,
+            "interval",
+            hours=app.schedule_hours,
+            id="bp_incremental",
+            max_instances=1,
+            coalesce=True,
+        )
     if not skip_celery_duplicates:
         scheduler.add_job(
             enqueue_ready_job,
@@ -200,20 +206,26 @@ def start(app: AppConfig) -> None:
         max_instances=1,
         coalesce=True,
     )
+    notes: list[str] = []
+    if skip_etl_duplicates:
+        notes.append("旧链全量增量由 bp_etl legacy_index 接管")
+    if skip_celery_duplicates:
+        notes.append("20m 巡检与 05:30 crypto 兜底由 Celery beat 负责")
     logger.info(
-        "调度器启动: 每 %d 小时增量更新 + 每 %d 小时 CFFEX 增量 + 每 %d 小时 crypto 增量%s",
-        app.schedule_hours,
+        "调度器启动: %s每 %d 小时 CFFEX 增量 + 每 %d 小时 crypto 增量%s",
+        "" if skip_etl_duplicates else f"每 {app.schedule_hours} 小时增量更新 + ",
         app.cffex_sync_hours,
         app.crypto_sync_hours,
-        "（20m 巡检与 05:30 crypto 兜底由 Celery beat 负责）"
-        if skip_celery_duplicates
-        else " + 每 20 分钟巡检排队 + 每日 05:30 北京 crypto 兜底重算",
+        f"（{'；'.join(notes)}）" if notes else " + 每 20 分钟巡检排队 + 每日 05:30 北京 crypto 兜底重算",
     )
     # 关键顺序: 先 start 再跑首轮。
     # 首轮全量增量会遍历数百个标的(每个 3~5s, 可达数十分钟)，若在 start 前同步执行，
     # 5 分钟级的加密合约采集、20 分钟巡检等任务全部被阻塞。
     # 首轮增量在后台线程里跑（BlockingScheduler.start() 会一直阻塞，之后的代码不会执行）
-    for target, name in ((job, "bp-initial-ingest"), (cffex_job, "bp-initial-cffex")):
+    startup_targets: list[tuple] = [(cffex_job, "bp-initial-cffex")]
+    if not skip_etl_duplicates:
+        startup_targets.insert(0, (job, "bp-initial-ingest"))
+    for target, name in startup_targets:
         threading.Thread(target=target, name=name, daemon=True).start()
     try:
         scheduler.start()

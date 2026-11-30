@@ -440,7 +440,7 @@ class Orchestrator:
             return
         if result.adjust != "hfq":
             return
-        if now.timetz().replace(tzinfo=None) < dtime(16, 30):
+        if result.trade_date >= now.date() and now.timetz().replace(tzinfo=None) < dtime(16, 30):
             return
         last = self._legacy_clean_last
         if last is not None and now - last < LEGACY_CLEAN_MIN_INTERVAL:
