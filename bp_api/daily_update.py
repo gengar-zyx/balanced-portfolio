@@ -82,7 +82,12 @@ def enqueue_ready_portfolios(
                FROM bp_portfolio p
                LEFT JOIN bp_portfolio_update_state st ON st.portfolio_id = p.portfolio_id
                LEFT JOIN LATERAL (
-                   SELECT MIN(s.last_clean_date) AS min_clean
+                   SELECT CASE
+                              WHEN COUNT(*) = 0
+                                OR COUNT(*) FILTER (WHERE s.last_clean_date IS NULL) > 0
+                              THEN NULL
+                              ELSE MIN(s.last_clean_date)
+                          END AS min_clean
                    FROM (
                        SELECT DISTINCT symbol, source
                        FROM bp_portfolio_asset

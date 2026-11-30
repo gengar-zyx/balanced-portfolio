@@ -214,3 +214,18 @@ def test_one_dispatch_failure_does_not_strand_remaining_portfolios(database, mon
             "SELECT portfolio_id, status, celery_id FROM bp_task ORDER BY portfolio_id"
         ).fetchall() == [(1, "queued", None), (2, "queued", "celery-2")]
     assert published == [1, 2]
+
+
+def test_portfolio_with_partial_missing_clean_date_is_skipped(database):
+    database.portfolio(1, status="error", result_date=None)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO bp_asset_data_status VALUES ('missing_asset', 'global_index_em', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO bp_portfolio_asset VALUES (1, 'missing_asset', 'global_index_em')"
+        )
+        conn.commit()
+    with database.connect() as conn:
+        assert daily_update.enqueue_ready_portfolios(conn) == []
+        assert conn.execute("SELECT count(*) FROM bp_task").fetchone() == (0,)

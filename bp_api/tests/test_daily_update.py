@@ -151,3 +151,21 @@ def test_queue_failure_uses_existing_background_executor(monkeypatch):
     monkeypatch.setattr(tasks, "run_backtest_background", lambda pid, cfg, task_id: calls.append((pid, cfg, task_id)))
     daily_update._dispatch_backtest(conn, "task-2", 2)
     assert calls == [("pool", config), (2, config, "task-2")]
+
+
+def test_enqueue_ready_sql_treats_any_missing_clean_date_as_null(monkeypatch):
+    """MIN(last_clean_date) 在 SQL 中会忽略 NULL；必须显式拦截任一缺失成分，避免无限重排失败。"""
+    conn = _Connection([(1, 1, "error", None, None)])
+    create_calls = []
+    monkeypatch.setattr(
+        daily_update.tasking,
+        "create_task",
+        lambda *_args, **_kwargs: create_calls.append(True),
+    )
+
+    queued = daily_update.enqueue_ready_portfolios(conn, include_failed=True)
+
+    assert queued == []
+    assert create_calls == []
+    select_sql = next(sql for sql, _ in conn.executed if "SELECT p.portfolio_id" in sql)
+    assert "COUNT(*) FILTER (WHERE s.last_clean_date IS NULL) > 0" in select_sql

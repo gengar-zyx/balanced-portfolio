@@ -402,6 +402,50 @@ def _fetch_hk_index_sina(symbol: str, start: date, end: date, extra: dict) -> pd
     return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
 
 
+_GLOBAL_INDEX_SINA_ALIASES: dict[str, str] = {
+    "英国富时100": "英国富时100指数",
+    "富时100": "英国富时100指数",
+    "德国DAX30": "德国DAX 30种股价指数",
+    "德国DAX": "德国DAX 30种股价指数",
+    "法国CAC40": "法CAC40指数",
+    "荷兰AEX": "荷兰AEX综合指数",
+    "巴西BOVESPA": "巴西BOVESPA股票指数",
+    "巴西IBOVESPA": "巴西BOVESPA股票指数",
+    "日经225": "日经225指数",
+    "韩国KOSPI": "首尔综合指数",
+    "印度孟买SENSEX": "印度孟买SENSEX指数",
+    "孟买SENSEX": "印度孟买SENSEX指数",
+    "澳大利亚标普200": "澳大利亚标准普尔200指数",
+    "澳大利亚ASX200": "澳大利亚标准普尔200指数",
+    "欧洲斯托克50": "欧洲Stoxx50指数",
+}
+
+# 东财全球指数中文名 → Yahoo Finance 指数代码（核对 akshare index_global_em_symbol_map：
+# 东财「纳斯达克」对应 100.NDX 即纳斯达克100，而非综合指数 ^IXIC）。
+_GLOBAL_INDEX_YF_MAP: dict[str, str] = {
+    "标普500": "^GSPC",
+    "纳斯达克": "^NDX",
+    "纳斯达克100": "^NDX",
+    "道琼斯": "^DJI",
+    "英国富时100": "^FTSE",
+    "富时100": "^FTSE",
+    "德国DAX30": "^GDAXI",
+    "德国DAX": "^GDAXI",
+    "法国CAC40": "^FCHI",
+    "荷兰AEX": "^AEX",
+    "日经225": "^N225",
+    "韩国KOSPI": "^KS11",
+    "印度孟买SENSEX": "^BSESN",
+    "孟买SENSEX": "^BSESN",
+    "澳大利亚标普200": "^AXJO",
+    "澳大利亚ASX200": "^AXJO",
+    "巴西BOVESPA": "^BVSP",
+    "巴西IBOVESPA": "^BVSP",
+    "欧洲斯托克50": "^STOXX50E",
+    "富时新加坡海峡时报": "^STI",
+}
+
+
 def _fetch_global_index_em(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
     raw = ak.index_global_hist_em(symbol=symbol)  # 全量, 中文列
     df = _rename(
@@ -412,11 +456,24 @@ def _fetch_global_index_em(symbol: str, start: date, end: date, extra: dict) -> 
 
 
 def _fetch_global_index_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    sina_symbol = _GLOBAL_INDEX_SINA_ALIASES.get(symbol, symbol)
     try:
-        raw = ak.index_global_hist_sina(symbol=symbol)  # 近1000条
-    except Exception:  # noqa: BLE001
+        raw = ak.index_global_hist_sina(symbol=sina_symbol)  # 近1000条
+    except KeyError:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    except Exception as exc:  # noqa: BLE001
+        if _is_conn_error(exc):
+            raise
         return pd.DataFrame(columns=STANDARD_COLUMNS)
     return _finalize(_rename(raw, {"date": "trade_date"}), start, end)
+
+
+def _fetch_global_index_yfinance(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    """Yahoo Finance 全球指数降级源，兜底东财被掐断且新浪映射表未覆盖的欧美/亚太指数。"""
+    ticker = _GLOBAL_INDEX_YF_MAP.get(symbol)
+    if not ticker:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    return _fetch_crypto_yfinance(ticker, start, end, extra)
 
 
 def _fetch_cmdty_main_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
@@ -822,6 +879,9 @@ SOURCES: dict[str, SourceAdapter] = {
     "global_index_sina": SourceAdapter(
         "global_index_sina", "index_global_hist_sina", False, True, False, _fetch_global_index_sina
     ),
+    "global_index_yfinance": SourceAdapter(
+        "global_index_yfinance", "yfinance.download", True, True, False, _fetch_global_index_yfinance
+    ),
     "cmdty_main_sina": SourceAdapter(
         "cmdty_main_sina", "futures_main_sina", True, True, False, _fetch_cmdty_main_sina
     ),
@@ -888,9 +948,10 @@ AGGREGATE_CHAINS: dict[str, list[str]] = {
     "cn_index_em": ["cn_index_sina", "cn_index_tx", "index_tx"],
     "cn_index_em_px": ["cn_index_tx", "index_tx"],
     "hk_index_em": ["hk_index_sina"],
-    "global_index_em": ["global_index_sina"],
+    "global_index_em": ["global_index_sina", "global_index_yfinance"],
     "etf_em": ["etf_tx"],
     "crypto_yfinance": ["btc_cme_sina"],
+    "dxy_em": ["crypto_yfinance"],
 }
 
 

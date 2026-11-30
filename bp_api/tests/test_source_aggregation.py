@@ -203,3 +203,76 @@ def test_symbol_not_found_is_not_unreachable_subclass():
     """两个异常必须是兄弟而非父子 —— 归错一边就会把死标的放行。"""
     assert not issubclass(src.SymbolNotFoundError, src.UnreachableSourceError)
     assert not issubclass(src.UnreachableSourceError, src.SymbolNotFoundError)
+
+
+def test_global_index_sina_aliases_match_akshare_map():
+    """东财→新浪全球指数别名映射的目标键必须全部存在于 akshare 新浪映射表中。"""
+    from akshare.index.index_global_sina import index_global_sina_symbol_map
+
+    for em_name, sina_name in src._GLOBAL_INDEX_SINA_ALIASES.items():
+        assert sina_name in index_global_sina_symbol_map, f"{em_name} -> {sina_name} 不在新浪映射表中"
+
+
+def test_global_index_em_falls_back_to_sina_with_alias():
+    """东财全球指数被掐断时，非美指数通过别名映射命中新浪降级源。"""
+    sina_raw = pd.DataFrame(
+        {
+            "date": ["2026-11-26", "2026-11-27"],
+            "open": [38000.0, 38100.0],
+            "high": [38200.0, 38300.0],
+            "low": [37900.0, 38000.0],
+            "close": [38100.0, 38250.0],
+            "volume": [0, 0],
+        }
+    )
+    called = []
+
+    def fake_sina(symbol):
+        called.append(symbol)
+        return sina_raw
+
+    down_em = dataclasses.replace(src.SOURCES["global_index_em"], fetch=_conn_error_fetch)
+    with patch.dict(src.SOURCES, {"global_index_em": down_em}), patch.object(
+        src.ak, "index_global_hist_sina", side_effect=fake_sina
+    ):
+        df = src.fetch_with_fallback(
+            "global_index_em", "日经225", date(2026, 11, 26), date(2026, 11, 27), {}
+        )
+    assert called == ["日经225指数"]
+    assert float(df["close"].iloc[-1]) == 38250.0
+
+
+def test_global_index_em_falls_back_to_yfinance_for_us_indices():
+    """东财全球指数被掐断且新浪无美股映射时，继续降级到 Yahoo Finance (^GSPC / ^NDX)。"""
+    assert src.AGGREGATE_CHAINS["global_index_em"] == ["global_index_sina", "global_index_yfinance"]
+    yf_calls = []
+
+    def fake_yf(ticker, start, end, extra):
+        yf_calls.append(ticker)
+        return _df([date(2026, 11, 26), date(2026, 11, 27)], [6000.0, 6032.5])
+
+    down_em = dataclasses.replace(src.SOURCES["global_index_em"], fetch=_conn_error_fetch)
+    with patch.dict(src.SOURCES, {"global_index_em": down_em}), patch.object(
+        src.ak, "index_global_hist_sina", side_effect=KeyError("标普500")
+    ), patch.object(src, "_fetch_crypto_yfinance", side_effect=fake_yf):
+        df = src.fetch_with_fallback(
+            "global_index_em", "标普500", date(2026, 11, 26), date(2026, 11, 27), {}
+        )
+    assert yf_calls == ["^GSPC"]
+    assert float(df["close"].iloc[-1]) == 6032.5
+    assert src._GLOBAL_INDEX_YF_MAP["纳斯达克"] == "^NDX"
+
+
+def test_dxy_em_falls_back_to_crypto_yfinance():
+    """dxy_em 东财 push2his 被掐断时，降级到 crypto_yfinance (DX-Y.NYB)。"""
+    assert src.AGGREGATE_CHAINS["dxy_em"] == ["crypto_yfinance"]
+    down_em = dataclasses.replace(src.SOURCES["dxy_em"], fetch=_conn_error_fetch)
+    yf_ok = dataclasses.replace(
+        src.SOURCES["crypto_yfinance"],
+        fetch=lambda sym, s, e, ex: _df([date(2026, 11, 26), date(2026, 11, 27)], [106.1, 105.8]),
+    )
+    with patch.dict(src.SOURCES, {"dxy_em": down_em, "crypto_yfinance": yf_ok}):
+        df = src.fetch_with_fallback(
+            "dxy_em", "DX-Y.NYB", date(2026, 11, 26), date(2026, 11, 27), {}
+        )
+    assert float(df["close"].iloc[-1]) == 105.8
