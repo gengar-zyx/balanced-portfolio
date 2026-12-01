@@ -207,3 +207,18 @@ def test_public_data_health_unavailable_when_table_missing(
     assert body["data"] is None
     assert body["meta"]["available"] is False
     assert body["error"] is None
+
+
+def test_latest_trading_date_rolls_back_before_close_confirm() -> None:
+    """盘前/盘中（15:10 前）基准日应回退 T-1，避免覆盖率全部显示 0%。"""
+    import datetime as dt
+
+    conn_before = FakeConn([[(date(2026, 11, 30),)]])
+    before_close = dt.datetime(2026, 12, 1, 9, 24, tzinfo=data_health.CN)
+    assert data_health._latest_trading_date(conn_before, now=before_close) == date(2026, 11, 30)
+    assert conn_before.statements[0][1] == (date(2026, 11, 30),)
+
+    conn_after = FakeConn([[(date(2026, 12, 1),)]])
+    after_close = dt.datetime(2026, 12, 1, 15, 15, tzinfo=data_health.CN)
+    assert data_health._latest_trading_date(conn_after, now=after_close) == date(2026, 12, 1)
+    assert conn_after.statements[0][1] == (date(2026, 12, 1),)

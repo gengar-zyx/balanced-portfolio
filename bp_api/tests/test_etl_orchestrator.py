@@ -390,3 +390,38 @@ def test_run_wave_fund_nav_uses_full_table_coverage_when_master_smaller_than_exp
     assert result.coverage == pytest.approx(0.95)
     assert seen_cov == {"expected": 100, "codes": None}
     assert "upsert_dataset_state" in [name for name, _ in rec.calls]
+
+
+def test_incomplete_wave_clears_already_filled_symbols_from_backlog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """部分补齐但未达标时，应删除已补齐标的的旧 backlog 行，防止过期 next_retry_at 触发每分钟空转。"""
+    rec = _patch(monkeypatch)
+    codes = ["600000", "600001", "600002", "600003"]
+    runner = FakeRunner(REGISTRY["a_stock"], codes, {"hfq": [_bar("600000"), _bar("600001")]})
+    conn = FakeConn(fetchone_queue=[None])
+    now = datetime(2026, 11, 23, 16, 0, tzinfo=CN)
+    orch = _orchestrator(conn, runner, now=now)
+
+    result = orch.run_wave("a_stock", "hfq", trade_date=D2, now=now)
+    assert result.ok is False
+    clear_calls = [k for name, (_a, k) in rec.calls if name == "clear_backlog"]
+    assert clear_calls and clear_calls[0]["symbols"] == ["600000", "600001"]
+    upsert_calls = [k for name, (_a, k) in rec.calls if name == "upsert_backlog"]
+    assert upsert_calls and upsert_calls[0]["symbols"] == ["600002", "600003"]
+
+
+def test_run_backlog_reconcile_advances_dataset_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_backlog 对账达标清理 backlog 时应同步推进 bp_etl_dataset_state。"""
+    rec = _patch(monkeypatch)
+    monkeypatch.setattr(orch_mod, "due_backlog_dates", lambda *a, **kw: [D2])
+    monkeypatch.setattr(orch_mod, "prune_backlog_symbols", lambda *a, **kw: 0)
+    runner = FakeRunner(REGISTRY["a_stock"], ["600036"], {"hfq": [_bar("600036")]})
+    conn = FakeConn()
+    now = datetime(2026, 11, 24, 9, 0, tzinfo=CN)
+    orch = _orchestrator(conn, runner, now=now)
+    monkeypatch.setattr(orch, "_db_coverage", lambda *a, **kw: 1.0)
+
+    orch.run_backlog(now=now)
+    state_calls = [args for name, (args, _kw) in rec.calls if name == "upsert_dataset_state"]
+    assert state_calls and state_calls[0][1] == "a_stock" and state_calls[0][3] == D2

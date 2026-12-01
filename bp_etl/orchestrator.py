@@ -416,6 +416,15 @@ class Orchestrator:
         else:
             result.next_retry_in = retry_interval(result.wave)
             if self._write_enabled:
+                # 清理已补齐标的的旧 backlog 行，避免其过期的 next_retry_at 导致每分钟重复触发追赶。
+                if present:
+                    clear_backlog(
+                        conn,
+                        spec.name,
+                        trade_date,
+                        result.adjust,
+                        symbols=sorted(present),
+                    )
                 upsert_backlog(
                     conn,
                     dataset=spec.name,
@@ -698,6 +707,8 @@ class Orchestrator:
                         except Exception:  # noqa: BLE001
                             coverage = 0.0
                         if coverage >= runner.spec.coverage_min:
+                            if self._write_enabled:
+                                upsert_dataset_state(conn, name, adjust, trade_date, None)
                             cleared = clear_backlog(conn, name, trade_date, adjust)
                             conn.commit()
                             logger.info(
@@ -720,10 +731,11 @@ class Orchestrator:
                             )
                             conn.commit()
                             continue
+                        retry_wave = 4 if trade_date < now.date() else 2
                         outcomes.append(
                             self.run_wave(
                                 name, adjust, trade_date=trade_date,
-                                wave=2, now=now, force=True,
+                                wave=retry_wave, now=now, force=True,
                             )
                         )
         return outcomes

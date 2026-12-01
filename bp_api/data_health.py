@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Query
 from pydantic import BaseModel
@@ -16,6 +17,8 @@ from . import auth, db
 
 logger = logging.getLogger(__name__)
 
+CN = ZoneInfo("Asia/Shanghai")
+_CLOSE_CONFIRM_TIME = dt.time(15, 10)
 DATASET_NAMES = ("a_stock", "hk_stock", "etf", "fund_nav")
 _COVERAGE_KIND = {"a_stock": "stock", "hk_stock": "stock", "etf": "etf", "fund_nav": "fund"}
 
@@ -32,11 +35,15 @@ def _iso(value: Any) -> Any:
     return value
 
 
-def _latest_trading_date(conn: Any) -> Optional[dt.date]:
+def _latest_trading_date(conn: Any, *, now: dt.datetime | None = None) -> Optional[dt.date]:
+    """最近一个已收盘确认的 A 股交易日（15:10 前回退到 T-1，避免盘前/盘中覆盖全显 0%）。"""
+    ref = (now or dt.datetime.now(CN)).astimezone(CN)
+    cutoff = ref.date() if ref.time() >= _CLOSE_CONFIRM_TIME else ref.date() - dt.timedelta(days=1)
     with conn.cursor() as cur:
         cur.execute(
             "SELECT max(cal_date) FROM bp_trading_calendar"
-            " WHERE market='CN' AND is_trading AND cal_date <= current_date"
+            " WHERE market='CN' AND is_trading AND cal_date <= %s",
+            (cutoff,),
         )
         row = cur.fetchone()
     return row[0] if row else None
@@ -113,7 +120,17 @@ def _coverage_counts(conn: Any, latest: dt.date | None) -> dict[str, Any]:
         hk_total = cur.fetchone()[0]
         cur.execute("SELECT count(*) FROM bp_etf_master")
         etf_total = cur.fetchone()[0]
-        cur.execute("SELECT count(*) FROM bp_fund_master")
+        cur.execute(
+            "SELECT CASE"
+            "  WHEN count(*) FILTER (WHERE fund_code ~ '^[0-9]{6}$') > 0"
+            "    THEN count(*) FILTER (WHERE fund_code ~ '^[0-9]{6}$')"
+            "  ELSE COALESCE(("
+            "    SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily"
+            "    WHERE trade_date = (SELECT max(trade_date) FROM bp_fund_nav_daily WHERE trade_date < %s)"
+            "  ), count(*))"
+            " END FROM bp_fund_master",
+            (latest,),
+        )
         fund_total = cur.fetchone()[0]
     return {
         "a_stock": {"covered": int(a_ok or 0), "total": int(a_total or 0)},

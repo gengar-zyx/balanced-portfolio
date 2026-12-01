@@ -351,11 +351,24 @@ def query_etl_progress(conn: Any, *, etl_limit: int = 20) -> dict[str, Any]:
             )
 
         backlog_total = sum(int(d.get("backlog") or 0) for d in serialized_datasets)
+
+        def _is_empty_master(item: dict[str, Any]) -> bool:
+            cov = item.get("coverage")
+            return (
+                isinstance(cov, dict)
+                and int(cov.get("total") or 0) == 0
+                and int(item.get("backlog") or 0) == 0
+                and item.get("last_success_date") is None
+            )
+
         catching_up_count = sum(
             1
             for d in serialized_datasets
-            if not d.get("ready")
-            or (isinstance(d.get("last_run"), dict) and d["last_run"].get("status") == "catching_up")
+            if not _is_empty_master(d)
+            and (
+                not d.get("ready")
+                or (isinstance(d.get("last_run"), dict) and d["last_run"].get("status") == "catching_up")
+            )
         )
         return {
             "available": True,
