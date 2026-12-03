@@ -112,6 +112,10 @@ def is_single_user_mode() -> bool:
 def _single_user_context() -> UserContext:
     try:
         user = get_user_by_email(settings.admin_email)
+        if user is not None and user.user_id is not None:
+            return UserContext(user.user_id, user.email, "admin", True, True)
+        ensure_admin()
+        user = get_user_by_email(settings.admin_email)
         if user is not None:
             return UserContext(user.user_id, user.email, "admin", True, True)
     except Exception:  # noqa: BLE001 - 单测或连接池未初始化时降级返回默认超管上下文

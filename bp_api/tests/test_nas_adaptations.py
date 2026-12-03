@@ -116,6 +116,115 @@ def test_normal_mode_still_requires_bearer_token(monkeypatch):
     assert auth.optional_user("") is None
 
 
+def test_single_user_context_recovers_missing_user_id_via_ensure_admin(monkeypatch):
+    monkeypatch.setenv("BP_SINGLE_USER_MODE", "true")
+    state = {"ensured": False}
+
+    def _fake_get_user(email: str):
+        if state["ensured"]:
+            return auth.UserContext(7, email, "admin", True, True)
+        return None
+
+    def _fake_ensure_admin():
+        state["ensured"] = True
+
+    monkeypatch.setattr(auth, "get_user_by_email", _fake_get_user)
+    monkeypatch.setattr(auth, "ensure_admin", _fake_ensure_admin)
+
+    ctx = auth._single_user_context()
+    assert state["ensured"] is True
+    assert ctx.user_id == 7
+    assert ctx.is_admin is True
+
+
+def test_single_user_mode_allows_creating_mcp_agent_token_without_totp(monkeypatch):
+    import datetime as dt
+    from fastapi import FastAPI
+    from bp_api import agent_auth
+
+    totp_row = {"enabled": False, "secret": None}
+    inserted: list[tuple] = []
+
+    class _Cur:
+        def __init__(self):
+            self._one = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            norm = " ".join(sql.split())
+            if norm.startswith("SELECT totp_enabled, totp_secret FROM bp_user"):
+                self._one = (totp_row["enabled"], totp_row["secret"])
+            elif norm.startswith("INSERT INTO bp_agent_token"):
+                inserted.append(params)
+                self._one = (dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc),)
+
+        def fetchone(self):
+            return self._one
+
+    class _Conn:
+        def __init__(self):
+            self.committed = False
+
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            self.committed = True
+
+    @contextmanager
+    def _get_conn():
+        yield _Conn()
+
+    monkeypatch.setattr(agent_auth.db, "get_conn", _get_conn)
+    monkeypatch.setattr(
+        auth,
+        "get_user_by_email",
+        lambda email: auth.UserContext(1, email, "admin", True, True),
+    )
+
+    test_app = FastAPI()
+    agent_auth.register_routes(test_app)
+    client = TestClient(test_app)
+
+    # 单用户模式：无 Authorization、未绑定 2FA，直接创建成功
+    monkeypatch.setenv("BP_SINGLE_USER_MODE", "true")
+    res = client.post("/api/auth/agent-tokens", json={"name": "nas-agent", "scopes": ["read"]})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["token"].startswith("bp_agent_")
+    assert len(inserted) == 1
+
+    # 单用户模式：即使历史库里 totp_enabled=true，也无需输入 OTP 即可创建
+    totp_row["enabled"] = True
+    totp_row["secret"] = "JBSWY3DPEHPK3PXP"
+    res2 = client.post("/api/auth/agent-tokens", json={"name": "nas-agent-2", "scopes": ["read"]})
+    assert res2.status_code == 200
+    assert res2.json()["token"].startswith("bp_agent_")
+    assert len(inserted) == 2
+
+    # 常规模式：管理员仍强制校验两步验证
+    monkeypatch.setenv("BP_SINGLE_USER_MODE", "false")
+    test_app.dependency_overrides[auth.require_user] = lambda: auth.UserContext(
+        1, "admin@nas.local", "admin", True, True
+    )
+    totp_row["enabled"] = False
+    totp_row["secret"] = None
+    res_no_2fa = client.post("/api/auth/agent-tokens", json={"name": "blocked", "scopes": ["read"]})
+    assert res_no_2fa.status_code == 403
+    assert "两步验证" in res_no_2fa.json()["detail"]
+
+    totp_row["enabled"] = True
+    totp_row["secret"] = "JBSWY3DPEHPK3PXP"
+    res_no_otp = client.post("/api/auth/agent-tokens", json={"name": "blocked-otp", "scopes": ["read"]})
+    assert res_no_otp.status_code == 400
+    assert "两步验证码" in res_no_otp.json()["detail"]
+
+
 # ---------------------------------------------------------------------------
 # 2. Docker 自动幂等迁移器
 # ---------------------------------------------------------------------------

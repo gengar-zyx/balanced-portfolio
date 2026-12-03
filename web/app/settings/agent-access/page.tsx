@@ -15,11 +15,27 @@ const SCOPE_LABELS: Record<AgentScope, string> = {
 };
 
 export default function AgentAccessPage() {
-  const { ready, userId, email, totpEnabled, mustSetup2fa } = useAuth();
+  const { ready, userId, email, totpEnabled, mustSetup2fa, singleUserMode } = useAuth();
   // Remount all sensitive state if the signed-in account changes.
   if (!ready) return <main className="mx-auto max-w-4xl p-6">正在加载账户…</main>;
-  if (!email || userId == null) return <main className="mx-auto max-w-4xl p-6"><h1 className="text-2xl font-semibold">Agent 访问</h1><p className="mt-3 text-muted-foreground">请通过右上角登录后管理访问令牌。</p></main>;
-  return <AgentAccess key={userId} userId={userId} totpEnabled={totpEnabled} mustSetup2fa={mustSetup2fa} />;
+  if (!email || userId == null) {
+    return (
+      <main className="mx-auto max-w-4xl p-6">
+        <h1 className="text-2xl font-semibold">Agent 访问</h1>
+        <p className="mt-3 text-muted-foreground">
+          {singleUserMode ? "单用户模式账户尚未就绪，请检查数据库初始化后刷新页面。" : "请通过右上角登录后管理访问令牌。"}
+        </p>
+      </main>
+    );
+  }
+  return (
+    <AgentAccess
+      key={userId}
+      userId={userId}
+      totpEnabled={!singleUserMode && totpEnabled}
+      mustSetup2fa={!singleUserMode && mustSetup2fa}
+    />
+  );
 }
 
 function AgentAccess({ userId, totpEnabled, mustSetup2fa }: { userId: number; totpEnabled: boolean; mustSetup2fa: boolean }) {

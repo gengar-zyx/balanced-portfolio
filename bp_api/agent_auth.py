@@ -117,10 +117,11 @@ def register_routes(app):
                 row = cur.fetchone()
                 if not row:
                     raise HTTPException(401, '用户不可用')
-                if user.is_admin and not row[0]:
-                    raise HTTPException(403, '管理员须先绑定两步验证')
-                if row[0] and not (row[1] and payload.otp_code and pyotp.TOTP(row[1]).verify(payload.otp_code, valid_window=1)):
-                    raise HTTPException(400, '请输入正确的两步验证码')
+                if not auth.is_single_user_mode():
+                    if user.is_admin and not row[0]:
+                        raise HTTPException(403, '管理员须先绑定两步验证')
+                    if row[0] and not (row[1] and payload.otp_code and pyotp.TOTP(row[1]).verify(payload.otp_code, valid_window=1)):
+                        raise HTTPException(400, '请输入正确的两步验证码')
                 token = 'bp_agent_' + secrets.token_urlsafe(32)
                 tid = str(uuid.uuid4())
                 cur.execute('''INSERT INTO bp_agent_token
