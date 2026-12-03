@@ -76,6 +76,20 @@ if _env_flag("BP_ENABLE_DAILY_AUDIT_SCHEDULE", False):
         "schedule": crontab(minute=30, hour=9, day_of_week="1-5"),  # 工作日 09:30 Asia/Shanghai
     }
 
+# 跟踪指数免费源行情采集：默认随每日体检开关启用，也可通过 BP_ENABLE_INDEX_QUOTES_SCHEDULE 单独覆盖。
+if _env_flag(
+    "BP_ENABLE_INDEX_QUOTES_SCHEDULE",
+    _env_flag("BP_ENABLE_DAILY_AUDIT_SCHEDULE", False),
+):
+    _BEAT_SCHEDULE["index-quotes-free-evening"] = {
+        "task": "bp_api.sync_index_quotes_free",
+        "schedule": crontab(minute=30, hour="16,20", day_of_week="1-5"),  # 工作日 16:30 / 20:30 采集+补缺
+    }
+    _BEAT_SCHEDULE["index-quotes-free-morning-backfill"] = {
+        "task": "bp_api.sync_index_quotes_free",
+        "schedule": crontab(minute=0, hour=9, day_of_week="1-5"),  # 工作日 09:00 兜底（09:30 体检前）
+    }
+
 if _env_flag("BP_ENABLE_MVI_SCHEDULE", False):
     _BEAT_SCHEDULE["compute-mvi-daily"] = {
         "task": "bp_api.compute_mvi",

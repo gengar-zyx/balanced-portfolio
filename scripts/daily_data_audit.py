@@ -35,7 +35,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
 
 # 直接执行 python scripts/daily_data_audit.py 时 sys.path[0] 是 scripts/，
@@ -49,6 +49,18 @@ from bp_etl.registry import REGISTRY  # noqa: E402
 
 logger = logging.getLogger("daily_data_audit")
 CN = timezone(timedelta(hours=8))
+#: A 股收盘确认时点（CST）：与 bp_api.data_health 一致，盘前/盘中（含 09:30 定时体检）回退 T-1。
+CLOSE_CONFIRM_TIME = time(15, 10)
+
+
+def default_reference_date(now: Optional[datetime] = None) -> date:
+    """默认参考日（CST）：15:10 收盘确认前回退到 T-1，避免 09:30 把未收盘当日当应到日。"""
+    current = (now or datetime.now(CN)).astimezone(CN)
+    return (
+        current.date()
+        if current.time() >= CLOSE_CONFIRM_TIME
+        else current.date() - timedelta(days=1)
+    )
 
 #: 覆盖率阈值（v3 类直接取 registry.coverage_min，保证与 ETL 门控同口径）。
 COVERAGE_THRESHOLDS: dict[str, float] = {
@@ -193,11 +205,29 @@ def load_dataset_state(conn: Any, dataset: str, adjust: str) -> Optional[date]:
     return row[0] if row and row[0] is not None else None
 
 
-def load_latest_run_coverage(conn: Any, dataset: str, adjust: str) -> tuple[Optional[float], Optional[date]]:
+def load_latest_run_coverage(
+    conn: Any,
+    dataset: str,
+    adjust: str,
+    expected: Optional[date] = None,
+) -> tuple[Optional[float], Optional[date]]:
+    # bp_etl_run 没有 adjust 列（adjust 记录在 detail JSONB 内），
+    # 审计按 detail->>'adjust' 过滤，避免 UndefinedColumn。
+    # 优先取目标交易日（expected）的最新运行记录，避免历史 backlog 重试覆盖当日覆盖率。
+    if expected is not None:
+        row = _fetchone(
+            conn,
+            "SELECT achieved_coverage, trade_date FROM bp_etl_run"
+            " WHERE dataset = %s AND COALESCE(detail->>'adjust', '') = %s"
+            " AND trade_date = %s"
+            " ORDER BY run_id DESC LIMIT 1",
+            (dataset, adjust, expected),
+        )
+        if row:
+            coverage = float(row[0]) if row[0] is not None else None
+            return coverage, row[1]
     row = _fetchone(
         conn,
-        # bp_etl_run 没有 adjust 列（adjust 记录在 detail JSONB 内），
-        # 审计按 detail->>'adjust' 过滤，避免 UndefinedColumn。
         "SELECT achieved_coverage, trade_date FROM bp_etl_run"
         " WHERE dataset = %s AND COALESCE(detail->>'adjust', '') = %s"
         " ORDER BY run_id DESC LIMIT 1",
@@ -209,55 +239,76 @@ def load_latest_run_coverage(conn: Any, dataset: str, adjust: str) -> tuple[Opti
     return coverage, row[1]
 
 
-TABLE_BY_DATASET: dict[str, tuple[str, str, Optional[str]]] = {
-    # dataset -> (table, key_column, adjust 过滤; None = 无 adjust 维度)
-    "a_stock": ("bp_stock_quote_daily", "symbol", "adjust"),
-    "hk_stock": ("bp_stock_quote_daily", "symbol", "adjust"),
-    "etf": ("bp_etf_quote_daily", "etf_code", "adjust"),
-    "fund_nav": ("bp_fund_nav_daily", "fund_code", None),
+TABLE_BY_DATASET: dict[str, tuple[str, str, Optional[str], Optional[int]]] = {
+    # dataset -> (table, key_column, adjust 过滤; None = 无 adjust 维度, symbol 长度过滤)
+    "a_stock": ("bp_stock_quote_daily", "symbol", "adjust", 6),
+    "hk_stock": ("bp_stock_quote_daily", "symbol", "adjust", 5),
+    "etf": ("bp_etf_quote_daily", "etf_code", "adjust", None),
+    "fund_nav": ("bp_fund_nav_daily", "fund_code", None, None),
+}
+
+#: bar 类数据集主表计数 SQL（用于识别未初始化空主表，避免与 bp_etl 的 empty_universe 跳过冲突）。
+MASTER_COUNT_SQL: dict[str, str] = {
+    "a_stock": (
+        "SELECT count(*) FROM bp_stock_master"
+        " WHERE market IN ('SH','SZ','BJ') AND is_delisted = FALSE"
+    ),
+    "hk_stock": (
+        "SELECT count(*) FROM bp_stock_master"
+        " WHERE market = 'HK' AND is_delisted = FALSE"
+    ),
+    "etf": "SELECT count(*) FROM bp_etf_master",
 }
 
 
+def load_master_count(conn: Any, dataset: str) -> Optional[int]:
+    """bar 类数据集主表规模；未配置（如 fund_nav 走全市场批量源）返回 None。"""
+    sql = MASTER_COUNT_SQL.get(dataset)
+    if not sql:
+        return None
+    row = _fetchone(conn, sql)
+    return int(row[0] or 0) if row else 0
+
+
 def load_raw_max(conn: Any, dataset: str, adjust: str) -> Optional[date]:
-    table, key, adjust_col = TABLE_BY_DATASET[dataset]
+    table, key, adjust_col, symbol_length = TABLE_BY_DATASET[dataset]
+    clauses: list[str] = []
+    params: list[Any] = []
     if adjust_col:
-        row = _fetchone(
-            conn, f"SELECT max(trade_date) FROM {table} WHERE adjust = %s", (adjust,)
-        )
-    else:
-        row = _fetchone(conn, f"SELECT max(trade_date) FROM {table}")
+        clauses.append(f"{adjust_col} = %s")
+        params.append(adjust)
+    if symbol_length is not None:
+        clauses.append(f"length({key}) = %s")
+        params.append(symbol_length)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    row = _fetchone(conn, f"SELECT max(trade_date) FROM {table}{where}", params)
     return row[0] if row and row[0] is not None else None
 
 
 def load_prev_day_ratio(conn: Any, dataset: str, adjust: str, expected: date) -> Optional[float]:
     """无 bp_etl_run 覆盖时的兜底：当日行数 / 上一交易日行数。"""
-    table, key, adjust_col = TABLE_BY_DATASET[dataset]
+    table, key, adjust_col, symbol_length = TABLE_BY_DATASET[dataset]
+    base_clauses: list[str] = []
+    base_params: list[Any] = []
     if adjust_col:
-        today_row = _fetchone(
-            conn,
-            f"SELECT count(DISTINCT {key}) FROM {table}"
-            " WHERE adjust = %s AND trade_date = %s",
-            (adjust, expected),
-        )
-        prev_row = _fetchone(
-            conn,
-            f"SELECT count(DISTINCT {key}) FROM {table}"
-            " WHERE adjust = %s AND trade_date = ("
-            f" SELECT max(trade_date) FROM {table} WHERE adjust = %s AND trade_date < %s)",
-            (adjust, adjust, expected),
-        )
-    else:
-        today_row = _fetchone(
-            conn,
-            f"SELECT count(DISTINCT {key}) FROM {table} WHERE trade_date = %s",
-            (expected,),
-        )
-        prev_row = _fetchone(
-            conn,
-            f"SELECT count(DISTINCT {key}) FROM {table} WHERE trade_date = ("
-            f" SELECT max(trade_date) FROM {table} WHERE trade_date < %s)",
-            (expected,),
-        )
+        base_clauses.append(f"{adjust_col} = %s")
+        base_params.append(adjust)
+    if symbol_length is not None:
+        base_clauses.append(f"length({key}) = %s")
+        base_params.append(symbol_length)
+    prefix = f"{' AND '.join(base_clauses)} AND " if base_clauses else ""
+    today_row = _fetchone(
+        conn,
+        f"SELECT count(DISTINCT {key}) FROM {table} WHERE {prefix}trade_date = %s",
+        [*base_params, expected],
+    )
+    prev_row = _fetchone(
+        conn,
+        f"SELECT count(DISTINCT {key}) FROM {table}"
+        f" WHERE {prefix}trade_date = ("
+        f" SELECT max(trade_date) FROM {table} WHERE {prefix}trade_date < %s)",
+        [*base_params, *base_params, expected],
+    )
     today_count = int(today_row[0] or 0) if today_row else 0
     prev_count = int(prev_row[0] or 0) if prev_row else 0
     if prev_count <= 0:
@@ -545,9 +596,10 @@ def load_freshness(conn: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
     """执行全部检查，返回可序列化报告（不写库）。"""
-    reference = reference or date.today()
+    reference = reference or default_reference_date()
     expected = expected_trade_date(conn, reference) or reference
     checks: list[AuditCheck] = []
+    master_counts: dict[str, Optional[int]] = {}
 
     # 1) v3 四类（A 股/港股/ETF/基金）：as_of 时效 + 覆盖率
     for dataset, adjust in (
@@ -559,7 +611,38 @@ def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
         state_as_of = load_dataset_state(conn, dataset, adjust)
         raw_as_of = load_raw_max(conn, dataset, adjust)
         as_of = max([day for day in (state_as_of, raw_as_of) if day is not None], default=None)
-        coverage, run_date = load_latest_run_coverage(conn, dataset, adjust)
+        if as_of is None and dataset in MASTER_COUNT_SQL:
+            if dataset not in master_counts:
+                master_counts[dataset] = load_master_count(conn, dataset)
+            if master_counts[dataset] == 0:
+                # 与 bp_etl empty_universe 跳过及 admin_tasks._is_empty_master 同口径：
+                # 未初始化主表的数据集降级为 warn（不触发每日红卡错误告警）。
+                skip_detail = {
+                    "skipped": True,
+                    "reason": "empty_master",
+                    "master_count": 0,
+                    "as_of": None,
+                    "expected_date": expected.isoformat(),
+                    "state_as_of": None,
+                }
+                checks.append(
+                    AuditCheck(dataset, f"as_of_lag_trading_days[{adjust}]", None, 0, "warn", skip_detail)
+                )
+                checks.append(
+                    AuditCheck(
+                        dataset,
+                        f"coverage[{adjust}]",
+                        None,
+                        COVERAGE_THRESHOLDS[dataset],
+                        "warn",
+                        {"skipped": True, "reason": "empty_master", "master_count": 0},
+                    )
+                )
+                continue
+        try:
+            coverage, run_date = load_latest_run_coverage(conn, dataset, adjust, expected=expected)
+        except TypeError:
+            coverage, run_date = load_latest_run_coverage(conn, dataset, adjust)
         if coverage is None:
             coverage = load_prev_day_ratio(conn, dataset, adjust, expected)
         checks.append(
@@ -838,7 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="每日 09:30 全站数据体检（8 类数据覆盖率/时效/准确性）",
     )
     parser.add_argument("--date", dest="date", default=None,
-                        help="参考日 YYYY-MM-DD（默认今天；应到交易日取 <= 该日的最近交易日）")
+                        help="参考日 YYYY-MM-DD（默认 CST 15:10 后取今日、15:10 前回退昨日；应到日取 <= 该日的最近交易日）")
     parser.add_argument("--dry-run", action="store_true", help="只输出报告，不写库")
     parser.add_argument("--output", default=None, help="额外把 JSON 报告写入该文件")
     parser.add_argument("--skip-accuracy", action="store_true", help="跳过准确性检查")
@@ -852,7 +935,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     )
-    reference = date.fromisoformat(args.date) if args.date else date.today()
+    reference = date.fromisoformat(args.date) if args.date else default_reference_date()
     from bp_ingest.config import load_config  # noqa: PLC0415
     from bp_ingest.db import connect  # noqa: PLC0415
 

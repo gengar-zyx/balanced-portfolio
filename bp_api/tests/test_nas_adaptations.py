@@ -627,3 +627,46 @@ def test_ingest_scheduler_keeps_legacy_incremental_when_etl_off(monkeypatch):
 
     assert "bp_incremental" in added_ids
     assert "bp-initial-ingest" in started_threads
+
+
+def test_sync_index_quotes_free_task_runs_script_and_parses_json(monkeypatch):
+    import subprocess
+
+    fake_stdout = (
+        '{"status": "ok", "target_date": "2026-12-02", "universe": 438,'
+        ' "db_covered": 435, "coverage": 0.9932, "rows_written": 420}'
+    )
+    seen_cmd: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        seen_cmd.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout=fake_stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    result = jobs.run_sync_index_quotes_free()
+    assert result["ok"] is True
+    assert result["target_date"] == "2026-12-02"
+    assert result["db_covered"] == 435
+    assert result["universe"] == 438
+    assert seen_cmd and seen_cmd[0][1].endswith("scripts/index_quotes_free.py")
+    assert "--json" in seen_cmd[0]
+
+
+def test_index_quotes_free_schedule_defaults_to_daily_audit_flag(monkeypatch):
+    import importlib
+
+    from bp_api.workers import celery_app as celery_mod
+
+    monkeypatch.setenv("BP_ENABLE_DAILY_AUDIT_SCHEDULE", "true")
+    monkeypatch.delenv("BP_ENABLE_INDEX_QUOTES_SCHEDULE", raising=False)
+    reloaded = importlib.reload(celery_mod)
+    try:
+        sched = reloaded.celery_app.conf.beat_schedule
+        assert "daily-data-audit" in sched
+        assert "index-quotes-free-evening" in sched
+        assert "index-quotes-free-morning-backfill" in sched
+        assert sched["index-quotes-free-evening"]["task"] == "bp_api.sync_index_quotes_free"
+        assert sched["index-quotes-free-morning-backfill"]["task"] == "bp_api.sync_index_quotes_free"
+    finally:
+        monkeypatch.delenv("BP_ENABLE_DAILY_AUDIT_SCHEDULE", raising=False)
+        importlib.reload(celery_mod)

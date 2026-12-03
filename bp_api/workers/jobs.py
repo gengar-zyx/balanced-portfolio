@@ -324,3 +324,55 @@ def run_compute_mvi() -> dict:
         "ok": proc.returncode == 0,
         "returncode": proc.returncode,
     }
+
+
+@celery_app.task(name="bp_api.sync_index_quotes_free")
+def run_sync_index_quotes_free() -> dict:
+    """Docker/NAS 跟踪指数免费源日线行情采集（子进程执行，结束后自动回收内存）。"""
+    import json as _json
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "index_quotes_free.py"
+    if not script.is_file():
+        return {"ok": False, "skipped": True, "reason": "scripts/index_quotes_free.py 不存在"}
+
+    proc = subprocess.run(
+        [_sys.executable, str(script), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        check=False,
+    )
+    payload: dict = {}
+    if proc.stdout.strip():
+        try:
+            payload = _json.loads(proc.stdout)
+        except ValueError:
+            payload = {"raw_stdout": proc.stdout[-800:]}
+    if proc.returncode != 0:
+        logger.error(
+            "指数免费源行情采集失败(rc=%s): %s",
+            proc.returncode,
+            (proc.stderr or proc.stdout)[-800:],
+        )
+    else:
+        logger.info(
+            "指数免费源行情采集完成: target=%s status=%s covered=%s/%s rows=%s",
+            payload.get("target_date"),
+            payload.get("status"),
+            payload.get("db_covered"),
+            payload.get("universe"),
+            payload.get("rows_written"),
+        )
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "status": payload.get("status"),
+        "target_date": payload.get("target_date"),
+        "universe": payload.get("universe"),
+        "db_covered": payload.get("db_covered"),
+        "coverage": payload.get("coverage"),
+        "rows_written": payload.get("rows_written"),
+    }

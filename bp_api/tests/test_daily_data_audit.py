@@ -344,3 +344,95 @@ def test_main_writes_output_file(
     assert ada.main(["--date", "2026-11-27", "--output", str(out)]) == 0
     capsys.readouterr()
     assert json.loads(out.read_text(encoding="utf-8"))["stat_date"] == "2026-11-27"
+
+
+def test_default_reference_date_rolls_back_before_close_confirm() -> None:
+    """09:30 定时体检（15:10 收盘确认前）默认参考日应回退 T-1，避免把未收盘当日当应到日。"""
+    from datetime import datetime
+
+    morning = datetime(2026, 12, 3, 9, 30, tzinfo=ada.CN)
+    assert ada.default_reference_date(now=morning) == date(2026, 12, 2)
+
+    before_close = datetime(2026, 12, 3, 15, 9, tzinfo=ada.CN)
+    assert ada.default_reference_date(now=before_close) == date(2026, 12, 2)
+
+    at_close = datetime(2026, 12, 3, 15, 10, tzinfo=ada.CN)
+    assert ada.default_reference_date(now=at_close) == date(2026, 12, 3)
+
+
+def test_audit_downgrades_empty_master_datasets_to_warn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """etf / hk_stock 主表为空且无历史数据时，应降级为 warn 而非触发每日红卡告警。"""
+    _patch_healthy(monkeypatch)
+    monkeypatch.setattr(
+        ada,
+        "load_dataset_state",
+        lambda conn, ds, adj: None if ds in ("etf", "hk_stock") else D,
+    )
+    monkeypatch.setattr(
+        ada,
+        "load_raw_max",
+        lambda conn, ds, adj: None if ds in ("etf", "hk_stock") else D,
+    )
+    monkeypatch.setattr(
+        ada,
+        "load_master_count",
+        lambda conn, ds: 0 if ds in ("etf", "hk_stock") else 5000,
+    )
+    report = ada.audit(object(), reference=D)
+    assert report["summary"]["error"] == 0
+    assert report["exit_code"] == 0
+    by_key = {(c["dataset"], c["metric"]): c for c in report["checks"]}
+    for ds in ("etf", "hk_stock"):
+        for metric in ("as_of_lag_trading_days[bfq]", "as_of_lag_trading_days[hfq]", "coverage[bfq]", "coverage[hfq]"):
+            chk = by_key[(ds, metric)]
+            assert chk["status"] == "warn"
+            assert chk["detail"]["skipped"] is True
+            assert chk["detail"]["reason"] == "empty_master"
+
+
+def test_audit_keeps_error_when_master_non_empty_but_data_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """主表非空但无数据时仍必须报 error，不可被空主表逻辑误放行。"""
+    _patch_healthy(monkeypatch)
+    monkeypatch.setattr(ada, "load_dataset_state", lambda conn, ds, adj: None if ds == "etf" else D)
+    monkeypatch.setattr(ada, "load_raw_max", lambda conn, ds, adj: None if ds == "etf" else D)
+    monkeypatch.setattr(ada, "load_master_count", lambda conn, ds: 800)
+    report = ada.audit(object(), reference=D)
+    by_key = {(c["dataset"], c["metric"]): c for c in report["checks"]}
+    assert by_key[("etf", "as_of_lag_trading_days[bfq]")]["status"] == "error"
+    assert report["exit_code"] == 1
+
+
+def test_load_raw_max_filters_symbol_length_for_a_and_hk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """bp_stock_quote_daily 共表时，a_stock/hk_stock 必须按 6/5 位代码隔离。"""
+    seen: list[tuple[str, tuple]] = []
+
+    def fake_fetchone(conn, sql, params=()):
+        seen.append((sql, tuple(params)))
+        return (D,)
+
+    monkeypatch.setattr(ada, "_fetchone", fake_fetchone)
+    assert ada.load_raw_max(object(), "hk_stock", "bfq") == D
+    assert ada.load_raw_max(object(), "a_stock", "hfq") == D
+    assert "length(symbol) = %s" in seen[0][0] and seen[0][1] == ("bfq", 5)
+    assert "length(symbol) = %s" in seen[1][0] and seen[1][1] == ("hfq", 6)
+
+
+def test_load_latest_run_coverage_prefers_expected_trade_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """优先取 expected 当日覆盖率，避免历史 backlog 重试失败覆盖当日结果。"""
+    seen: list[tuple[str, tuple]] = []
+
+    def fake_fetchone(conn, sql, params=()):
+        seen.append((sql, tuple(params)))
+        if "AND trade_date = %s" in sql:
+            return (0.998, D)
+        return (0.12, date(2026, 11, 10))
+
+    monkeypatch.setattr(ada, "_fetchone", fake_fetchone)
+    cov, run_date = ada.load_latest_run_coverage(object(), "a_stock", "bfq", expected=D)
+    assert cov == pytest.approx(0.998)
+    assert run_date == D
+    assert len(seen) == 1
