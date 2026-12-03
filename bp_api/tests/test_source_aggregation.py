@@ -243,8 +243,12 @@ def test_global_index_em_falls_back_to_sina_with_alias():
 
 
 def test_global_index_em_falls_back_to_yfinance_for_us_indices():
-    """东财全球指数被掐断且新浪无美股映射时，继续降级到 Yahoo Finance (^GSPC / ^NDX)。"""
-    assert src.AGGREGATE_CHAINS["global_index_em"] == ["global_index_sina", "global_index_yfinance"]
+    """东财全球指数被掐断且新浪无美股映射时，继续降级到 Yahoo Finance (^GSPC / ^NDX) 及 us_sina。"""
+    assert src.AGGREGATE_CHAINS["global_index_em"] == [
+        "global_index_sina",
+        "global_index_yfinance",
+        "us_sina",
+    ]
     yf_calls = []
 
     def fake_yf(ticker, start, end, extra):
@@ -261,6 +265,39 @@ def test_global_index_em_falls_back_to_yfinance_for_us_indices():
     assert yf_calls == ["^GSPC"]
     assert float(df["close"].iloc[-1]) == 6032.5
     assert src._GLOBAL_INDEX_YF_MAP["纳斯达克"] == "^NDX"
+
+
+def test_global_index_em_falls_back_to_us_sina_when_yfinance_rate_limited():
+    """Yahoo 限流时美股指数继续降级到 us_sina（纳斯达克映射 .NDX，非美中文名返回空表）。"""
+    sina_calls = []
+
+    def fake_us_daily(symbol):
+        sina_calls.append(symbol)
+        return pd.DataFrame(
+            {
+                "date": ["2026-11-26", "2026-11-27"],
+                "open": [20000.0, 20100.0],
+                "high": [20200.0, 20300.0],
+                "low": [19900.0, 20050.0],
+                "close": [20150.0, 20250.0],
+                "volume": [100, 120],
+            }
+        )
+
+    down_em = dataclasses.replace(src.SOURCES["global_index_em"], fetch=_conn_error_fetch)
+    down_yf = dataclasses.replace(src.SOURCES["global_index_yfinance"], fetch=_raise_http_error)
+    with patch.dict(
+        src.SOURCES, {"global_index_em": down_em, "global_index_yfinance": down_yf}
+    ), patch.object(
+        src.ak, "index_global_hist_sina", side_effect=KeyError("纳斯达克")
+    ), patch.object(src.ak, "stock_us_daily", side_effect=fake_us_daily):
+        df = src.fetch_with_fallback(
+            "global_index_em", "纳斯达克", date(2026, 11, 26), date(2026, 11, 27), {}
+        )
+        non_us = src._fetch_us_sina("日经225", date(2026, 11, 26), date(2026, 11, 27), {})
+    assert sina_calls == [".NDX"]
+    assert float(df["close"].iloc[-1]) == 20250.0
+    assert non_us.empty
 
 
 def test_dxy_em_falls_back_to_crypto_yfinance():

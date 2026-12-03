@@ -194,7 +194,13 @@ def run_refresh_crypto() -> dict:
         raise
 
 
-@celery_app.task(name="bp_api.enqueue_ready")
+@celery_app.task(
+    name="bp_api.enqueue_ready",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=3,
+)
 def run_enqueue_ready() -> dict:
     """定时(beat)巡检: 刷新资产状态 + 排队就绪组合的 T-1 自动更新。
 
@@ -206,9 +212,25 @@ def run_enqueue_ready() -> dict:
 
     try:
         with db.get_conn() as conn:
-            refresh_all_asset_status(conn)
-            queued = enqueue_ready_portfolios(conn)
-            conn.commit()
+            # 防止 beat 每 20 分钟任务在慢巡检(5-7min)时重叠：并发 refresh_asset_status
+            # 曾在 bp_asset_data_status 上造成 PostgreSQL deadlock。
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_try_advisory_lock(hashtext('bp.enqueue_ready'))"
+                )
+                locked = bool(cur.fetchone()[0])
+            if not locked:
+                logger.info("beat enqueue_ready 已有实例在跑，跳过本轮")
+                return {"queued": 0, "skipped": "already_running"}
+            try:
+                refresh_all_asset_status(conn)
+                queued = enqueue_ready_portfolios(conn)
+                conn.commit()
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_unlock(hashtext('bp.enqueue_ready'))"
+                    )
         logger.info("beat 巡检完成, 排队 %d 个组合", len(queued))
         return {"queued": len(queued)}
     except Exception as exc:  # noqa: BLE001
@@ -375,4 +397,120 @@ def run_sync_index_quotes_free() -> dict:
         "db_covered": payload.get("db_covered"),
         "coverage": payload.get("coverage"),
         "rows_written": payload.get("rows_written"),
+    }
+
+
+@celery_app.task(name="bp_api.refresh_legacy_assets")
+def run_refresh_legacy_assets() -> dict:
+    """Docker/NAS 旧链组合资产 + 汇率收盘后轻量刷新（子进程执行，结束后自动回收内存）。"""
+    import json as _json
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "legacy_assets_refresh.py"
+    if not script.is_file():
+        return {"ok": False, "skipped": True, "reason": "scripts/legacy_assets_refresh.py 不存在"}
+
+    proc = subprocess.run(
+        [_sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=1200,
+        check=False,
+    )
+    symbols: list[str] = []
+    skipped = False
+    ingest_rc = None
+    clean_rc = None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = _json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            if isinstance(obj.get("symbols"), list):
+                symbols = [str(s) for s in obj["symbols"]]
+            if "skipped" in obj:
+                skipped = bool(obj["skipped"])
+            if "ingest" in obj:
+                ingest_rc = obj["ingest"]
+            if "clean" in obj:
+                clean_rc = obj["clean"]
+    if proc.returncode != 0:
+        logger.error(
+            "旧链组合资产刷新失败(rc=%s): %s",
+            proc.returncode,
+            (proc.stderr or proc.stdout)[-800:],
+        )
+    else:
+        logger.info(
+            "旧链组合资产刷新完成: symbols=%d skipped=%s ingest=%s clean=%s",
+            len(symbols),
+            skipped,
+            ingest_rc,
+            clean_rc,
+        )
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "symbols_count": len(symbols),
+        "skipped": skipped,
+        "ingest": ingest_rc,
+        "clean": clean_rc,
+    }
+
+
+@celery_app.task(name="bp_api.post_close_watchdog")
+def run_post_close_watchdog() -> dict:
+    """Docker/NAS 收盘后数据时效性看门狗（子进程执行，容器内无 PM2 时按数据集受锁自愈）。"""
+    import json as _json
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "post_close_watchdog.py"
+    if not script.is_file():
+        return {"ok": False, "skipped": True, "reason": "scripts/post_close_watchdog.py 不存在"}
+
+    proc = subprocess.run(
+        [_sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=2400,
+        check=False,
+    )
+    payload: dict = {}
+    if proc.stdout.strip():
+        try:
+            payload = _json.loads(proc.stdout)
+        except ValueError:
+            payload = {"raw_stdout": proc.stdout[-800:]}
+    breaches_before = payload.get("breaches_before") if isinstance(payload.get("breaches_before"), list) else []
+    breaches_after = payload.get("breaches_after") if isinstance(payload.get("breaches_after"), list) else []
+    actions = payload.get("actions") if isinstance(payload.get("actions"), list) else []
+    if proc.returncode != 0:
+        logger.error(
+            "收盘后数据时效性看门狗异常(rc=%s): %s",
+            proc.returncode,
+            (proc.stderr or proc.stdout)[-800:],
+        )
+    else:
+        logger.info(
+            "收盘后数据时效性看门狗完成: trading_day=%s before=%s after=%s actions=%d",
+            payload.get("trading_day"),
+            breaches_before,
+            breaches_after,
+            len(actions),
+        )
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "trading_day": payload.get("trading_day"),
+        "breaches_before": breaches_before,
+        "breaches_after": breaches_after,
+        "actions_count": len(actions),
     }

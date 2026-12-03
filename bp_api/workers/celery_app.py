@@ -96,6 +96,23 @@ if _env_flag("BP_ENABLE_MVI_SCHEDULE", False):
         "schedule": crontab(minute=10, hour=22, day_of_week="1-5"),  # 工作日 22:10 Asia/Shanghai
     }
 
+# 旧链组合资产 + 汇率收盘后轻量刷新：默认随每日体检开关启用，也可由 BP_ENABLE_LEGACY_ASSETS_SCHEDULE 覆盖。
+if _env_flag(
+    "BP_ENABLE_LEGACY_ASSETS_SCHEDULE",
+    _env_flag("BP_ENABLE_DAILY_AUDIT_SCHEDULE", False),
+):
+    _BEAT_SCHEDULE["legacy-assets-refresh"] = {
+        "task": "bp_api.refresh_legacy_assets",
+        "schedule": crontab(minute=30, hour="16,21", day_of_week="1-5"),  # 工作日 16:30 / 21:30 Asia/Shanghai
+    }
+
+# 收盘后数据时效性看门狗：容器内替代宿主机 /etc/cron.d/bp-watchdog，每 30 分钟巡检并按需自愈。
+if _env_flag("BP_ENABLE_WATCHDOG_SCHEDULE", False):
+    _BEAT_SCHEDULE["post-close-watchdog"] = {
+        "task": "bp_api.post_close_watchdog",
+        "schedule": crontab(minute="15,45", hour="16-22", day_of_week="1-5"),
+    }
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)

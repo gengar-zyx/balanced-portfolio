@@ -670,3 +670,183 @@ def test_index_quotes_free_schedule_defaults_to_daily_audit_flag(monkeypatch):
     finally:
         monkeypatch.delenv("BP_ENABLE_DAILY_AUDIT_SCHEDULE", raising=False)
         importlib.reload(celery_mod)
+
+
+# ---------------------------------------------------------------------------
+# 8. 上游时效性修复的容器化改造（估值 revalidate / 旧链刷新 / 收盘看门狗）
+# ---------------------------------------------------------------------------
+def test_valuation_revalidate_falls_back_to_bp_web_base(monkeypatch):
+    from bp_ingest import valuation_run
+
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"revalidated":true}'
+
+    def _fake_urlopen(req, timeout=10):
+        seen_urls.append(req.full_url)
+        return _FakeResp()
+
+    monkeypatch.setenv("BP_INTERNAL_REVALIDATE_TOKEN", "test-token-123456")
+    monkeypatch.delenv("BP_WEB_INTERNAL_URL", raising=False)
+    monkeypatch.setenv("BP_WEB_BASE", "http://web:3000/")
+    monkeypatch.setattr(valuation_run.urllib.request, "urlopen", _fake_urlopen)
+
+    assert valuation_run.ping_valuation_revalidate() is True
+    assert seen_urls == ["http://web:3000/api/revalidate/valuation"]
+
+
+def test_legacy_assets_refresh_uses_current_python_and_includes_fx_sina():
+    import sys
+
+    from scripts import legacy_assets_refresh as legacy_mod
+
+    assert legacy_mod._python_bin() == sys.executable
+
+    captured_sql: list[str] = []
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, _params=None):
+            captured_sql.append(sql)
+
+        def fetchall(self):
+            return [("USDCNY",), ("VOO",)]
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    assert legacy_mod._symbols(_Conn()) == ["USDCNY", "VOO"]
+    assert captured_sql and "source = 'fx_sina'" in captured_sql[0]
+
+
+def test_post_close_watchdog_container_mode_avoids_pm2_and_handles_skipped_legacy(
+    monkeypatch, tmp_path
+):
+    from datetime import datetime, timedelta
+
+    from scripts import post_close_watchdog as wd
+
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=wd.CN)
+    report = [
+        {"dataset": "etf", "breach": True},
+        {"dataset": "legacy_index", "breach": True},
+        {"dataset": "index_quotes", "breach": True},
+    ]
+
+    ran: list[tuple[list[str], str]] = []
+
+    def _fake_run(args, action, **_kwargs):
+        ran.append((list(args), action))
+        return {"action": action, "ok": True, "detail": "ok"}
+
+    monkeypatch.setenv("BP_WATCHDOG_RUNTIME", "docker")
+    monkeypatch.setenv("BP_WATCHDOG_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("BP_ETL_SKIP_DATASETS", "legacy_index")
+    monkeypatch.setattr(wd, "_etl_last_run", lambda _conn: now - timedelta(hours=2))
+    monkeypatch.setattr(wd, "_run", _fake_run)
+    monkeypatch.setattr(
+        wd,
+        "_pm2_restart",
+        lambda _name: (_ for _ in ()).throw(AssertionError("container mode must not call pm2")),
+    )
+
+    actions = wd.remediate(object(), report, now, dry_run=False)
+    action_names = [a["action"] for a in actions]
+
+    assert "bp_etl run etf" in action_names
+    assert "legacy_assets_refresh" in action_names
+    assert "index_quotes (celery-beat-owned)" in action_names
+    assert any(cmd[1:5] == ["-m", "bp_etl", "run", "--dataset"] and cmd[5] == "etf" for cmd, _ in ran)
+    assert any(cmd[1].endswith("scripts/legacy_assets_refresh.py") for cmd, _ in ran)
+
+
+def test_post_close_watchdog_run_falls_back_when_flock_binary_missing(monkeypatch, tmp_path):
+    import subprocess
+
+    from scripts import post_close_watchdog as wd
+
+    seen_cmd: list[list[str]] = []
+
+    def _fake_subproc(cmd, **_kwargs):
+        seen_cmd.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(wd.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(subprocess, "run", _fake_subproc)
+
+    res = wd._run(
+        ["python", "-c", "print(1)"],
+        "demo",
+        lock=str(tmp_path / "demo.lock"),
+    )
+    assert res["ok"] is True
+    assert seen_cmd == [["python", "-c", "print(1)"]]
+
+
+def test_legacy_assets_and_watchdog_celery_tasks_and_schedules(monkeypatch):
+    import importlib
+    import subprocess
+
+    from bp_api.workers import celery_app as celery_mod
+
+    def _fake_run(cmd, **_kwargs):
+        if cmd[1].endswith("scripts/legacy_assets_refresh.py"):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"symbols": ["USDCNY", "VOO"]}\n{"ok": true, "ingest": 0, "clean": 0}\n',
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"trading_day": true, "breaches_before": ["etf"], "breaches_after": [], "actions": [{"action": "bp_etl run etf"}]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    legacy_res = jobs.run_refresh_legacy_assets()
+    assert legacy_res == {
+        "ok": True,
+        "returncode": 0,
+        "symbols_count": 2,
+        "skipped": False,
+        "ingest": 0,
+        "clean": 0,
+    }
+    wd_res = jobs.run_post_close_watchdog()
+    assert wd_res == {
+        "ok": True,
+        "returncode": 0,
+        "trading_day": True,
+        "breaches_before": ["etf"],
+        "breaches_after": [],
+        "actions_count": 1,
+    }
+
+    monkeypatch.setenv("BP_ENABLE_DAILY_AUDIT_SCHEDULE", "true")
+    monkeypatch.delenv("BP_ENABLE_LEGACY_ASSETS_SCHEDULE", raising=False)
+    monkeypatch.setenv("BP_ENABLE_WATCHDOG_SCHEDULE", "true")
+    reloaded = importlib.reload(celery_mod)
+    try:
+        sched = reloaded.celery_app.conf.beat_schedule
+        assert sched["legacy-assets-refresh"]["task"] == "bp_api.refresh_legacy_assets"
+        assert sched["post-close-watchdog"]["task"] == "bp_api.post_close_watchdog"
+    finally:
+        monkeypatch.delenv("BP_ENABLE_DAILY_AUDIT_SCHEDULE", raising=False)
+        monkeypatch.delenv("BP_ENABLE_WATCHDOG_SCHEDULE", raising=False)
+        importlib.reload(celery_mod)

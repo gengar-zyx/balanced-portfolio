@@ -105,6 +105,27 @@ _ETL_RAW_TABLE: dict[str, tuple[str, str]] = {
     "etl_etf": ("bp_etf_quote_daily", "etf_code"),
 }
 
+# 旧口径 source（配置/组合资产仍使用这些 key）→ 原始行情表 + key 列。
+# 新 ETL 在 EM 被反爬时会把同一资产写到 etf_tx / sina_etf_kline:factor 等 fallback
+# source；历史 clean 只按配置 source 取数，导致 fallback 数据永远进不了清洗/回测
+# （2026-12-02 dashboard 滞后的根因）。这里在配置 source 缺最新行时，
+# 用同表其他 source 的增量行补齐（source 身份仍保留为配置值）。
+_LEGACY_RAW_TABLE: dict[str, tuple[str, str]] = {
+    "etf_em": ("bp_etf_quote_daily", "etf_code"),
+    "etf_sina": ("bp_etf_quote_daily", "etf_code"),
+    "etf_tx": ("bp_etf_quote_daily", "etf_code"),
+    # 指数行情同样存在「配置 source 落后、fallback source 已更新」的情况：
+    # 东财被反爬时 cn_index_em 停更，但 cn_index_sina/cn_index_tx 已有当日行；
+    # clean 若不合并就会让指数类组合资产停在 T-1（2026-12-03 dashboard 滞后根因之一）。
+    # 指数各源 close 为同一指数点位口径，合并安全；ETF hfq 的 fallback 行由 ETL
+    # anchors 重锚到主源基准，实测 510050 各源 close 连续（4.4510/4.4645/4.4555/4.3714/4.3508）。
+    "cn_index_em": ("bp_index_quote_daily", "symbol"),
+    "cn_index_sina": ("bp_index_quote_daily", "symbol"),
+    "cn_index_tx": ("bp_index_quote_daily", "symbol"),
+    "hk_index_em": ("bp_index_quote_daily", "symbol"),
+    "hk_index_tx": ("bp_index_quote_daily", "symbol"),
+}
+
 
 def _load_currency(conn: psycopg.Connection, symbol: str, source: str) -> str:
     """读取资产计价币种; 缺配置行(如测试夹具)视为 CNY。"""
@@ -201,6 +222,7 @@ def _load_raw(
     conn: psycopg.Connection, symbol: str, source: str, adjust: str = "bfq"
 ) -> pd.DataFrame:
     etl_target = _ETL_RAW_TABLE.get(source)
+    legacy_target = _LEGACY_RAW_TABLE.get(source)
     with conn.cursor() as cur:
         if etl_target is not None:
             table, key_column = etl_target
@@ -209,6 +231,80 @@ def _load_raw(
                 f" WHERE {key_column} = %s AND adjust = %s ORDER BY trade_date",
                 (symbol, adjust),
             )
+            rows = cur.fetchall()
+        elif legacy_target is not None:
+            table, key_column = legacy_target
+            cur.execute(
+                f"SELECT trade_date, open, high, low, close, volume FROM {table}"
+                f" WHERE {key_column} = %s AND source = %s AND adjust = %s"
+                " ORDER BY trade_date",
+                (symbol, source, adjust),
+            )
+            rows = cur.fetchall()
+            # 旧链 ETF 行落在 bp_index_quote_daily（source=etf_em），而 v3 ETF 行落在
+            # bp_etf_quote_daily；同一 etf_* source 需要**两张表合并**，否则
+            # 「旧链表已更新、v3 表没有」的 ETF 会一直停在 T-1（159399 事故）。
+            if source.startswith("etf_"):
+                cur.execute(
+                    "SELECT trade_date, open, high, low, close, volume"
+                    " FROM bp_index_quote_daily"
+                    " WHERE symbol = %s AND source = %s AND adjust = %s"
+                    " ORDER BY trade_date",
+                    (symbol, source, adjust),
+                )
+                seen_legacy = {r[0] for r in rows}
+                for extra in cur.fetchall():
+                    if extra[0] not in seen_legacy:
+                        rows.append(extra)
+                        seen_legacy.add(extra[0])
+                rows.sort(key=lambda r: r[0])
+            # fallback source 补最新增量：先看同表全 source 的最新交易日；
+            # 配置 source 落后时只追加其后的行，避免混入重复/旧数据。
+            cur.execute(
+                f"SELECT max(trade_date) FROM {table}"
+                f" WHERE {key_column} = %s AND adjust = %s",
+                (symbol, adjust),
+            )
+            latest_row = cur.fetchone()
+            global_latest = latest_row[0] if latest_row else None
+            if source.startswith("etf_"):
+                cur.execute(
+                    "SELECT max(trade_date) FROM bp_index_quote_daily"
+                    " WHERE symbol = %s AND adjust = %s",
+                    (symbol, adjust),
+                )
+                legacy_latest = cur.fetchone()
+                if legacy_latest and legacy_latest[0] is not None:
+                    if global_latest is None or legacy_latest[0] > global_latest:
+                        global_latest = legacy_latest[0]
+            local_latest = max((r[0] for r in rows), default=None)
+            if global_latest is not None and (
+                local_latest is None or global_latest > local_latest
+            ):
+                if local_latest is None:
+                    cur.execute(
+                        f"SELECT trade_date, open, high, low, close, volume FROM {table}"
+                        f" WHERE {key_column} = %s AND adjust = %s"
+                        " ORDER BY trade_date",
+                        (symbol, adjust),
+                    )
+                else:
+                    cur.execute(
+                        f"SELECT trade_date, open, high, low, close, volume FROM {table}"
+                        f" WHERE {key_column} = %s AND adjust = %s"
+                        " AND trade_date > %s ORDER BY trade_date",
+                        (symbol, adjust, local_latest),
+                    )
+                seen = {r[0] for r in rows}
+                for extra in cur.fetchall():
+                    if extra[0] not in seen:
+                        rows.append(extra)
+                        seen.add(extra[0])
+                rows.sort(key=lambda r: r[0])
+                logger.warning(
+                    "%s@%s: 配置 source 最新 %s，使用同表 fallback source 补到 %s",
+                    symbol, source, local_latest, global_latest,
+                )
         else:
             cur.execute(
                 """
@@ -219,7 +315,7 @@ def _load_raw(
                 """,
                 (symbol, source, adjust),
             )
-        rows = cur.fetchall()
+            rows = cur.fetchall()
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(

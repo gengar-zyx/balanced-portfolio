@@ -841,6 +841,37 @@ def _fetch_stock_tx(symbol: str, start: date, end: date, extra: dict) -> pd.Data
     return _fetch_tx_kline(symbol, start, end, adjust)
 
 
+def _fetch_us_sina(symbol: str, start: date, end: date, extra: dict) -> pd.DataFrame:
+    """美股 ETF/指数日线（新浪源 stock_us_daily）——Yahoo 429 时的免费备源。
+
+    与 crypto_yfinance 同为美股原始价口径（未复权/未折算），可被 _align_fallback_to_base
+    用重叠日收盘比值重锚；symbol 直接使用美股代码（VOO/IEF/TLT/SGOV/VXUS/IAUM/GLD）。
+    """
+    import akshare as ak  # noqa: PLC0415 - 延迟导入（生产 import 成本高）
+
+    # 中文名资产映射到新浪美股指数代码（东财「纳斯达克」对应 100.NDX 即纳斯达克100）；
+    # 其余 ASCII 美股 ticker（VOO/IEF/TLT 等）原样大写使用，非美中文名直接返回空表。
+    raw_sym = symbol.strip()
+    us_map = {
+        "标普500": ".INX",
+        "纳斯达克": ".NDX",
+        "纳斯达克100": ".NDX",
+        "纳斯达克综合": ".IXIC",
+        "道琼斯": ".DJI",
+    }
+    if raw_sym in us_map:
+        us_symbol = us_map[raw_sym]
+    elif raw_sym.isascii():
+        us_symbol = raw_sym.upper()
+    else:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    df = ak.stock_us_daily(symbol=us_symbol)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    df = _rename(df, {"date": "trade_date", "日期": "trade_date"})
+    return _finalize(df, start, end)
+
+
 # ---------------------------------------------------------------------
 # 注册表
 # ---------------------------------------------------------------------
@@ -906,6 +937,11 @@ SOURCES: dict[str, SourceAdapter] = {
     "btc_cme_sina": SourceAdapter(
         "btc_cme_sina", "futures_foreign_hist", True, True, False, _fetch_btc_cme_sina
     ),
+    # 美股 ETF（VOO/IEF/TLT/SGOV/VXUS/IAUM/GLD）新浪日线：
+    # crypto_yfinance 的非 BTC 标的在 Yahoo 429 时降级到本源，绝不回落到 BTC 期货。
+    "us_sina": SourceAdapter(
+        "us_sina", "stock_us_daily", False, True, False, _fetch_us_sina
+    ),
     "dxy_em": SourceAdapter(
         "dxy_em", "em_push2his_kline", True, False, False, _fetch_dxy_em
     ),
@@ -948,7 +984,7 @@ AGGREGATE_CHAINS: dict[str, list[str]] = {
     "cn_index_em": ["cn_index_sina", "cn_index_tx", "index_tx"],
     "cn_index_em_px": ["cn_index_tx", "index_tx"],
     "hk_index_em": ["hk_index_sina"],
-    "global_index_em": ["global_index_sina", "global_index_yfinance"],
+    "global_index_em": ["global_index_sina", "global_index_yfinance", "us_sina"],
     "etf_em": ["etf_tx"],
     "crypto_yfinance": ["btc_cme_sina"],
     "dxy_em": ["crypto_yfinance"],
@@ -1057,6 +1093,11 @@ def fetch_with_fallback(
     extra = extra or {}
     adapter = get_adapter(source)
     chain = AGGREGATE_CHAINS.get(source, [])
+    # crypto_yfinance 的降级链 btc_cme_sina 只对 BTC-USD 成立：
+    # 同一 source 还承载 VOO/IEF/TLT/SGOV/VXUS/IAUM/GLD 等美股 ETF，Yahoo 429 时
+    # 若把 BTC 期货价写进 ETF（实测 3135~126130 的量级），会静默污染回测。
+    if source == "crypto_yfinance" and symbol.strip().upper() != "BTC-USD":
+        chain = ["us_sina"]
     last_df: pd.DataFrame | None = None
     # 只要**任一个源**抛出过连接级异常, 「全链拿不到数据」就归因于可达性(可重试);
     # 反之若每个源都正常应答却一致为空, 那是代码不存在 —— 见 SymbolNotFoundError。
