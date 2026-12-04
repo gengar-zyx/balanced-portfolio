@@ -12,13 +12,13 @@
 
    ```dotenv
    BP_MCP_ENABLED=true
-   BP_MCP_ALLOWED_HOSTS=192.168.50.86:3001,192.168.50.86,localhost,localhost:*,127.0.0.1,127.0.0.1:*
-   BP_MCP_ALLOWED_ORIGINS=http://192.168.50.86:3001,http://localhost:3000,http://127.0.0.1:3000
+   BP_MCP_ALLOWED_HOSTS=192.0.2.10:3001,192.0.2.10,localhost,localhost:*,127.0.0.1,127.0.0.1:*
+   BP_MCP_ALLOWED_ORIGINS=http://192.0.2.10:3001,http://localhost:3000,http://127.0.0.1:3000
    ```
 
    Host 不含协议；如使用非默认端口，显式写入 `host:port`。本地默认允许 `localhost`、`127.0.0.1` 及其端口。Origin 是浏览器页面来源，可逗号分隔；没有 Origin 的原生客户端仍需通过 Host 和令牌验证。不要配置全局 `*`。
 
-   上述配置对应现有局域网入口 `http://192.168.50.86:3001`，保持原有端口与代理拓扑。同时允许不带端口的 IP，是为了兼容 Nginx 的 `proxy_set_header Host $host`；保留本机地址供 Next.js 转发使用。Host 白名单检查服务访问地址，不限制客户端设备 IP。通用 `.env.example` 仍默认关闭 MCP；本机 `.env` 不入 git，发布代码时需将这三项同步到服务器 `.env`。
+   以上为局域网入口 `http://192.0.2.10:3001` 的配置示例（部署时替换为实际域名或内网 IP）。同时允许不带端口的 IP，是为了兼容 Nginx 的 `proxy_set_header Host $host`；保留本机地址供 Next.js 转发使用。Host 白名单检查服务访问地址，不限制客户端设备 IP。通用 `.env.example` 仍默认关闭 MCP；本机 `.env` 不入 git，发布代码时需将这三项同步到服务器 `.env`。
 
 4. 采用更新后的 Nginx 模板：`location = /mcp` 转发 FastAPI，禁用缓冲和缓存。生产环境通过 HTTPS 暴露服务。保持 `/api/session*` 转发 Next.js。
 5. 同步升级并重启 API 和 Celery worker；worker 的计算任务领取是原子的，防止重复投递或队列发送结果不确定时重复计算。
@@ -26,15 +26,15 @@
 
    必须先部署包含 MCP 的代码和依赖、确认迁移 33 已执行，再加载服务器 `.env` 并重启 API。若使用现有 PM2 部署，在项目根目录执行 `set -a; source .env; set +a`，随后执行 `pm2 restart deploy/ecosystem.config.cjs --update-env`。如果通过 Next.js rewrite 提供 `/mcp`，首次升级还需重新构建前端。
 
-   验证 `http://192.168.50.86:3001/mcp`：无令牌请求应返回 HTTP 401（404 表示入口尚未生效）；带网页创建的令牌，通过 MCP SDK 完成 `initialize()` 和 `list_tools()`。后文完整调用示例的 `MCP_URL` 使用该地址。
+   验证 `http://192.0.2.10:3001/mcp`：无令牌请求应返回 HTTP 401（404 表示入口尚未生效）；带网页创建的令牌，通过 MCP SDK 完成 `initialize()` 和 `list_tools()`。
 
 `BP_MCP_ENABLED` 默认为 `false`，关闭时不注册 MCP 和令牌管理接口，不启动 MCP 派发线程，也不要求旧数据库预先迁移。关闭后令牌仍保留在数据库中；重新开启时未过期且未撤销的令牌恢复可用。回滚前先等待正在计算的任务结束；数据库新增结构可以保留。
 
 开发时 Next.js 的 `/mcp` rewrite 也会转发到 `BP_API_BASE`。生产建议按 Nginx 模板直接转发 API。
 
-### 现有 Mac mini Docker 部署
+### Docker Compose 反向代理部署示例
 
-`192.168.50.86:3001` 使用 Docker Compose：宿主机 `3001` 映射至 Next.js `3000`，Next.js 再转发至 `http://api:8000`。此部署的 `BP_MCP_ALLOWED_HOSTS` 还须追加 `api:8000`，允许 rewrite 实际使用的内部 Host；客户端地址仍为 `http://192.168.50.86:3001/mcp`。
+以 `http://192.0.2.10:3001` 为例，使用 Docker Compose 时宿主机 `3001` 映射至 Next.js `3000`，Next.js 再转发至 `http://api:8000`。此部署的 `BP_MCP_ALLOWED_HOSTS` 还须追加 `api:8000`，允许 rewrite 实际使用的内部 Host；客户端地址仍为 `http://192.0.2.10:3001/mcp`。
 
 升级时先备份数据库和服务器 `.env`，构建 API、worker、beat 与 web 镜像，执行迁移 33，再以原 Compose 项目名重建这些服务。只执行 `docker compose restart` 不会加载修改后的 `.env`，应使用 `docker compose up -d --no-build api worker beat web`。保留原数据库和 Redis 数据卷，勿执行 `down -v`。先验证无令牌返回 401，再用 SDK 验证初始化、工具发现、临时定价与令牌撤销。
 
@@ -60,7 +60,7 @@
 
 ```json
 {
-  "url": "http://192.168.50.86:3001/mcp",
+  "url": "http://192.0.2.10:3001/mcp",
   "headers": {
     "Authorization": "Bearer <在网页创建的令牌>"
   }
@@ -113,7 +113,7 @@
 - 加密货币默认返回收盘快照和选定方法/窗口在有效交易日的相关系数；滚动和 BTC/DXY 平移序列按原始日期轴分页。CFFEX 保持同交易日收盘确认规则。
 - 金融计算的 NaN/Infinity 统一转成 JSON `null`。缺失行情和未就绪数据不会伪装成零值。
 
-### 对接 Beancount / Blissey 调仓建议
+### 对接外部账本 / 记账 Agent 调仓建议
 
 `get_target_allocation(portfolio_id, basis="last_rebalance", method=None)` 需要 `read` 权限，返回可与真实账户比较的策略目标。`method` 缺省时使用组合配置的默认方法；指定方法无结果时返回 `NOT_READY`，不会替换为其他方法。
 
@@ -148,7 +148,7 @@
 
 金额相关调用可使用十进制字符串权重，`0.6` 表示 60%。权重保留回测落库时的六位小数精度，总和可能存在每资产至多约 `0.000001` 的舍入误差；工具不自动归一化。`rebalance_band` 为可选的绝对权重偏离阈值（`0.05` 表示 5 个百分点）。`allocation_id` 对除自身以外的返回内容计算哈希，权重、口径、日期或结果版本发生变化时会改变；状态、版本与权重在同一数据库快照中读取。
 
-Blissey agent 可以先调用此工具，再调用自己的 Beancount 工具获取实际账户快照，按显式资产映射和同一估值日期计算偏离及调仓建议。建议记录 `allocation_id`、账本快照 ID、实际持仓估值日期、市场价格与汇率日期，向用户展示目标来源和数据时效。BP 中的指数等策略资产必须映射到实际证券；指数点位不能用于计算 ETF 买卖数量。此工具不会读取账本、改写分录或执行交易。
+外部记账/账本 Agent 可以先调用此工具，再调用自己的账本工具获取实际账户快照，按显式资产映射和同一估值日期计算偏离及调仓建议。建议记录 `allocation_id`、账本快照 ID、实际持仓估值日期、市场价格与汇率日期，向用户展示目标来源和数据时效。BP 中的指数等策略资产必须映射到实际证券；指数点位不能用于计算 ETF 买卖数量。此工具不会读取账本、改写分录或执行交易。
 
 ## 完整 SDK 示例
 

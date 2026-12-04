@@ -2,6 +2,12 @@
 .env
 .env.local
 .env.*.local
+.admin-initial-password
+
+# ===== 本地持久化数据与数据库备份 =====
+/data/
+/backups/
+*.dump
 
 # ===== Python 依赖与缓存 =====
 .venv/
