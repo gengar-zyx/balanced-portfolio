@@ -2,11 +2,13 @@
 """港股个股日线 ETL：腾讯行情（bfq/qfq/hfq）→ bp_stock_quote_daily。
 
 模式：
+  --mode sync      同步港股全市场代码列表（新浪港股行情）→ bp_stock_master(market='HK')
   --mode backfill  全量/补缺历史（腾讯 fqkline 不复权、hkfqkline 前/后复权，按 end 倒序分页）
   --mode daily     收盘后批量快照，仅写当日 bfq（腾讯 qt.gtimg.cn，60 只/请求）
   --mode weekly    近 N 天三口径增量（复权因子变化时刷新近端）
 
 用法：
+  python scripts/hk_stock_quotes.py --mode sync
   python scripts/hk_stock_quotes.py --mode backfill --threads 10
   python scripts/hk_stock_quotes.py --mode backfill --codes 00700,02020
   python scripts/hk_stock_quotes.py --mode daily
@@ -77,20 +79,56 @@ def load_env() -> dict:
     return values
 
 
-def db_conn() -> psycopg.Connection:
+def _db_params() -> dict:
     env = load_env()
-    host = os.getenv("BP_ETL_DB_HOST") or "127.0.0.1"
-    conn = psycopg.connect(
-        host=host,
-        port=int(env.get("PGPORT", "5432")),
-        dbname=env.get("PGDATABASE", "postgres"),
-        user=env.get("PGUSER", "postgres"),
-        password=env.get("PGPASSWORD", ""),
-    )
+    return {
+        "host": os.getenv("BP_ETL_DB_HOST") or os.getenv("PGHOST") or env.get("PGHOST") or "127.0.0.1",
+        "port": int(os.getenv("PGPORT") or env.get("PGPORT") or "5432"),
+        "dbname": os.getenv("PGDATABASE") or env.get("PGDATABASE") or "postgres",
+        "user": os.getenv("PGUSER") or env.get("PGUSER") or "postgres",
+        "password": os.getenv("PGPASSWORD") or env.get("PGPASSWORD") or "",
+    }
+
+
+def db_conn() -> psycopg.Connection:
+    conn = psycopg.connect(**_db_params())
     with conn.cursor() as cur:
         cur.execute("SET synchronous_commit = off")
     conn.commit()
     return conn
+
+
+def fetch_hk_universe() -> list[tuple[str, str]]:
+    """拉取新浪港股全市场列表 → [(stock_code, name)]。"""
+    import akshare as ak
+
+    df = ak.stock_hk_spot()
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for _, row in df.iterrows():
+        code = str(row.get("代码") or "").strip().zfill(5)
+        if not (code.isdigit() and len(code) == 5) or code in seen:
+            continue
+        seen.add(code)
+        name = str(row.get("中文名称") or row.get("英文名称") or code).strip()
+        out.append((code, name))
+    return out
+
+
+def sync_hk_master(universe: Sequence[tuple[str, str]]) -> int:
+    """将港股代码列表写入 bp_stock_master（market='HK'）。"""
+    rows = [(code, "HK", name) for code, name in universe]
+    with db_conn() as conn, conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO bp_stock_master (stock_code, market, name, is_delisted, updated_at)"
+            " VALUES (%s, %s, %s, FALSE, now())"
+            " ON CONFLICT (stock_code) DO UPDATE SET"
+            " market=EXCLUDED.market, name=EXCLUDED.name,"
+            " is_delisted=FALSE, updated_at=now()",
+            rows,
+        )
+        conn.commit()
+    return len(rows)
 
 
 def hk_universe(codes: Sequence[str] | None = None) -> list[str]:
@@ -509,7 +547,7 @@ def run_weekly(days: int, threads: int, source: str = "tencent") -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["backfill", "daily", "weekly"], default="backfill")
+    parser.add_argument("--mode", choices=["sync", "backfill", "daily", "weekly"], default="backfill")
     parser.add_argument("--codes", type=str, default="", help="逗号分隔，仅回填指定港股代码")
     parser.add_argument("--adjusts", type=str, default="bfq,qfq,hfq")
     parser.add_argument("--threads", type=int, default=8)
@@ -529,6 +567,11 @@ def main() -> int:
     adjusts = [item.strip() for item in args.adjusts.split(",") if item.strip()]
     end = date.fromisoformat(args.end) if args.end else datetime.now(CN).date()
     floor = date(1990, 1, 1) if args.full else end - timedelta(days=365 * args.years)
+    if args.mode == "sync":
+        universe = fetch_hk_universe()
+        synced = sync_hk_master(universe)
+        print(f"synced hk stock master: {synced}")
+        return 0
     if args.mode == "daily":
         if args.source == "sina":
             return run_daily_sina(args.threads)

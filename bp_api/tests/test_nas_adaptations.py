@@ -869,3 +869,22 @@ def test_etf_quotes_db_params_respects_container_env(monkeypatch):
         "user": "bp_user",
         "password": "secret_pw",
     }
+
+
+def test_hk_stock_quotes_db_params_respects_container_env(monkeypatch):
+    from scripts import hk_stock_quotes
+
+    monkeypatch.setattr(hk_stock_quotes, "load_env", lambda: {})
+    monkeypatch.delenv("BP_ETL_DB_HOST", raising=False)
+    monkeypatch.setenv("PGHOST", "db")
+    monkeypatch.setenv("PGPORT", "5432")
+    monkeypatch.setenv("PGDATABASE", "balanced_portfolio")
+    monkeypatch.setenv("PGUSER", "postgres")
+    monkeypatch.setenv("PGPASSWORD", "pw")
+    assert hk_stock_quotes._db_params() == {
+        "host": "db",
+        "port": 5432,
+        "dbname": "balanced_portfolio",
+        "user": "postgres",
+        "password": "pw",
+    }
