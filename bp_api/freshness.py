@@ -854,6 +854,98 @@ def _load_source_health(conn: Any) -> dict[str, Any]:
     return {"stat_date": _iso_cst(latest), "datasets": datasets}
 
 
+def _load_clean_pool_freshness(
+    conn: Any,
+    expected: Optional[dt.date],
+    trading_days: list[dt.date],
+    *,
+    max_stale_sample: int = 20,
+) -> dict[str, Any]:
+    """回测可选清洗池（bp_quote_clean / bp_asset_data_status）的真实新鲜度聚合。
+
+    与 8 类 v3 宽表数据集互补：回测引擎实际读取 bp_quote_clean（旧链可选资产池），
+    即使 v3 etf/hk_stock 主表未初始化或停更，本摘要仍直接反映回测池的前沿日、
+    按类别齐套率与滞后标的样本（如单只 159934@etf_sina 落后 1 个交易日）。
+    """
+    rows = _derive_rows(
+        conn,
+        "SELECT c.symbol, c.source, COALESCE(c.category, ''), s.last_clean_date"
+        " FROM bp_index_config c"
+        " LEFT JOIN bp_asset_data_status s"
+        "        ON s.symbol = c.symbol AND s.source = c.source"
+        " WHERE c.is_deleted = 0 AND c.is_selectable = TRUE AND c.managed_by IS NULL",
+    )
+    if not rows:
+        return {}
+    valid_dates = [r[3] for r in rows if r[3] is not None]
+    frontier = max(valid_dates) if valid_dates else None
+    ref_date = expected or frontier
+
+    by_category: dict[str, dict[str, Any]] = {}
+    stale_assets: list[dict[str, Any]] = []
+    up_to_date = 0
+
+    for symbol, source, category, last_clean in rows:
+        cat_key = str(category or "other")
+        cat_stat = by_category.setdefault(
+            cat_key,
+            {"total": 0, "up_to_date": 0, "stale_count": 0, "_max_date": None},
+        )
+        cat_stat["total"] += 1
+        if last_clean is not None and (
+            cat_stat["_max_date"] is None or last_clean > cat_stat["_max_date"]
+        ):
+            cat_stat["_max_date"] = last_clean
+
+        is_ok = bool(ref_date is not None and last_clean is not None and last_clean >= ref_date)
+        if is_ok:
+            up_to_date += 1
+            cat_stat["up_to_date"] += 1
+        else:
+            cat_stat["stale_count"] += 1
+            lag = (
+                len(trading_days_between(trading_days, last_clean, ref_date))
+                if last_clean is not None and ref_date is not None
+                else None
+            )
+            stale_assets.append(
+                {
+                    "asset_key": f"{symbol}@{source}",
+                    "category": cat_key,
+                    "last_clean_date": _iso_cst(last_clean),
+                    "lag_trading_days": lag,
+                }
+            )
+
+    categories_out: dict[str, dict[str, Any]] = {}
+    for cat_key in sorted(by_category):
+        st = by_category[cat_key]
+        categories_out[cat_key] = {
+            "total": st["total"],
+            "up_to_date": st["up_to_date"],
+            "stale_count": st["stale_count"],
+            "frontier_date": _iso_cst(st["_max_date"]),
+        }
+
+    stale_assets.sort(
+        key=lambda item: (
+            -(item["lag_trading_days"] if item["lag_trading_days"] is not None else 10**9),
+            item["asset_key"],
+        )
+    )
+    total = len(rows)
+    return {
+        "expected_date": _iso_cst(expected),
+        "frontier_date": _iso_cst(frontier),
+        "total": total,
+        "up_to_date": up_to_date,
+        "stale_count": total - up_to_date,
+        "coverage_ratio": round(up_to_date / total, 4) if total else None,
+        "by_category": categories_out,
+        "stale_assets": stale_assets[:max_stale_sample],
+    }
+
+
 def build_payload(
     conn: Any,
     *,
@@ -890,6 +982,7 @@ def build_payload(
         expected_trade_date(_SPEC_BY_KEY["index_quotes"], current, trading_days),
     )
     source_health = _load_source_health(conn)
+    clean_pool = _load_clean_pool_freshness(conn, expected_global, trading_days)
     extra: dict[str, Any] = {}
     for key in EXTRA_DATASETS:
         spec = EXTRA_SPECS[key]
@@ -925,6 +1018,8 @@ def build_payload(
             "index_coverage": index_coverage,
             # 最近一个 stat_date 的源健康聚合（bp_etl_source_health）
             "source_health": source_health,
+            # 回测可选清洗池（bp_quote_clean / bp_asset_data_status）的真实新鲜度
+            "clean_pool": clean_pool,
         },
         "error": None,
     }

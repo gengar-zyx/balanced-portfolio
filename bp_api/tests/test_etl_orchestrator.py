@@ -425,3 +425,54 @@ def test_run_backlog_reconcile_advances_dataset_state(monkeypatch: pytest.Monkey
     orch.run_backlog(now=now)
     state_calls = [args for name, (args, _kw) in rec.calls if name == "upsert_dataset_state"]
     assert state_calls and state_calls[0][1] == "a_stock" and state_calls[0][3] == D2
+
+
+def test_source_health_is_isolated_per_dataset_across_waves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归：a_stock 使用的 sina_kline/tencent_qt 不得串写到后续 fund_nav/legacy_index 名下。"""
+    rec = _patch(monkeypatch)
+    now = datetime(2026, 11, 23, 21, 0, tzinfo=CN)
+
+    class _ChannelUsingRunner(FakeRunner):
+        def __init__(self, spec, codes, bars_by_adjust, source_to_hit: str | None) -> None:
+            super().__init__(spec, codes, bars_by_adjust)
+            self._source_to_hit = source_to_hit
+
+        def fetch(self, adjust, codes, trade_date, channels):
+            if self._source_to_hit:
+                ch = channels.spawn(self._source_to_hit)
+                ch.metrics.record(ok=True, latency_s=0.02)
+            return super().fetch(adjust, codes, trade_date, channels)
+
+    a_runner = _ChannelUsingRunner(
+        REGISTRY["a_stock"], ["600036"], {"bfq": [_bar("600036", adjust="bfq")], "hfq": [_bar("600036")]},
+        "sina_kline",
+    )
+    legacy_runner = _ChannelUsingRunner(
+        REGISTRY["legacy_index"], ["000300"], {"hfq": [_bar("000300")]},
+        None,  # legacy_index 走旧 bp_ingest，不使用 ChannelManager
+    )
+    conn = FakeConn(fetchone_queue=[None, None, None])
+    orch = Orchestrator(
+        _config(),
+        runners={"a_stock": a_runner, "legacy_index": legacy_runner},
+        conn_factory=lambda: conn,
+        channel_manager=ChannelManager(_config()),
+        now_fn=lambda: now,
+        sleep_fn=lambda seconds: None,
+    )
+    monkeypatch.setattr(orch, "_try_lock", lambda c, d: True)
+    monkeypatch.setattr(orch, "_unlock", lambda c, d: None)
+    monkeypatch.setattr(orch, "_db_coverage", lambda *a, **kw: 1.0)
+    monkeypatch.setattr(orch, "_db_present_symbols", lambda *a, **kw: {"600036", "000300"})
+
+    orch.run_wave("a_stock", "bfq", trade_date=D2, now=now)
+    orch.run_wave("a_stock", "hfq", trade_date=D2, now=now)
+    orch.run_wave("legacy_index", "hfq", trade_date=D2, now=now)
+
+    health_calls = [kw for name, (_a, kw) in rec.calls if name == "record_source_health"]
+    # a_stock 跑了两波（bfq+hfq），同日累计 attempts=2；legacy_index 未用 ChannelManager，记录 0 条
+    assert [c["dataset"] for c in health_calls] == ["a_stock", "a_stock"]
+    assert health_calls[0]["source"] == "sina_kline" and health_calls[0]["snapshot"]["attempts"] == 1
+    assert health_calls[1]["source"] == "sina_kline" and health_calls[1]["snapshot"]["attempts"] == 2

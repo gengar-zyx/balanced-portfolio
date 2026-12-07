@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from bp_etl.channels import Channel, ChannelBanned, ChannelManager
+from bp_etl.channels import Channel, ChannelBanned, ChannelManager, diff_snapshots
 from bp_etl.config import EtlConfig
 from bp_etl.rate_limit import TokenBucket
 from bp_etl.retry import DeadlineExceeded, Deadline, with_deadline
@@ -123,3 +123,24 @@ def test_channel_manager_uses_configured_relay() -> None:
     assert channel.channel_kind == "relay_sg"
     assert channel.proxy == "http://127.0.0.1:10809"
     assert manager.snapshot().get("em_kline", {}).get("channel") == "relay_sg"
+
+
+def test_channel_manager_spawn_shares_metrics_and_diff_snapshots_isolates_wave() -> None:
+    manager = ChannelManager(_config())
+    before = manager.snapshot()
+    worker_ch = manager.spawn("tencent_kline")
+    worker_ch.metrics.record(ok=True, latency_s=0.05)
+    worker_ch.metrics.record(ok=False, latency_s=0.08)
+    after_wave1 = manager.snapshot()
+    d1 = diff_snapshots(before, after_wave1)
+    assert set(d1) == {"tencent_kline"}
+    assert d1["tencent_kline"]["attempts"] == 2
+    assert d1["tencent_kline"]["ok"] == 1
+    assert d1["tencent_kline"]["failed"] == 1
+
+    # 第二波次只使用了 em_rankhandler，diff 不得携带第一波的 tencent_kline
+    nav_ch = manager.get("em_rankhandler")
+    nav_ch.metrics.record(ok=True, latency_s=0.1)
+    d2 = diff_snapshots(after_wave1, manager.snapshot())
+    assert set(d2) == {"em_rankhandler"}
+    assert d2["em_rankhandler"]["attempts"] == 1

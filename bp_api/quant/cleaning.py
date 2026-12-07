@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
-from datetime import date as _date
+import statistics
+from datetime import date as _date, timedelta
 from typing import Optional
 
 import pandas as pd
@@ -116,15 +118,104 @@ _LEGACY_RAW_TABLE: dict[str, tuple[str, str]] = {
     "etf_tx": ("bp_etf_quote_daily", "etf_code"),
     # 指数行情同样存在「配置 source 落后、fallback source 已更新」的情况：
     # 东财被反爬时 cn_index_em 停更，但 cn_index_sina/cn_index_tx 已有当日行；
-    # clean 若不合并就会让指数类组合资产停在 T-1（2026-12-03 dashboard 滞后根因之一）。
-    # 指数各源 close 为同一指数点位口径，合并安全；ETF hfq 的 fallback 行由 ETL
-    # anchors 重锚到主源基准，实测 510050 各源 close 连续（4.4510/4.4645/4.4555/4.3714/4.3508）。
+    # 指数各源 close 为同一指数点位口径，合并安全；ETF 跨源合并必须在重叠日按
+    # 中位数收盘比重锚到主源基准（见 _reanchor_etf_fallback），禁止跨基准直拼。
     "cn_index_em": ("bp_index_quote_daily", "symbol"),
     "cn_index_sina": ("bp_index_quote_daily", "symbol"),
     "cn_index_tx": ("bp_index_quote_daily", "symbol"),
     "hk_index_em": ("bp_index_quote_daily", "symbol"),
     "hk_index_tx": ("bp_index_quote_daily", "symbol"),
 }
+
+# ETF 跨表/跨源兜底优先级（与 bp_etl/anchors.py 及 scripts/repair_quote_gaps.py 一致）
+_ETF_FALLBACK_PRIORITY: dict[str, int] = {
+    "tencent_etf_kline": 0,
+    "sina_etf_kline:factor": 1,
+    "tencent_kline": 2,
+    "tencent_etf_kline:ratio": 3,
+    "em_kline:anchored": 4,
+    "etf_em": 5,
+    "etf_tx": 6,
+    "etf_sina": 7,
+}
+_REANCHOR_OVERLAP_DAYS = 3
+_REANCHOR_LOOKBACK_DAYS = 90
+
+
+def _scale_price(value, ratio: float):
+    if value is None or pd.isna(value):
+        return None
+    return float(value) * ratio
+
+
+def _reanchor_etf_fallback(
+    local_rows: list[tuple],
+    fallback_rows: list[tuple],
+    local_latest: Optional[_date],
+) -> tuple[list[tuple], Optional[str], Optional[float]]:
+    """把 ETF fallback 源（如 bp_etf_quote_daily 的腾讯 hfq 基准）重锚到主源绝对基准。
+
+    规则（与 bp_etl/anchors.py 同口径）：
+    - 按源优先级择一单一连贯源，绝不把多个不同基准源的行混拼；
+    - local_latest 存在时，必须与主源在 <= local_latest 至少有 1 个重叠交易日，
+      取最近 3 个重叠日 (local_close / fb_close) 的中位数缩放 OHLC；
+    - 无重叠日则跳过该候选源（宁可滞后 1 日，绝不盲拼制造跨源假跳空）。
+    """
+    by_source: dict[str, dict[_date, tuple]] = {}
+    for row in fallback_rows:
+        src_name, d, o, h, l, c, v = row
+        if c is None or pd.isna(c):
+            continue
+        by_source.setdefault(str(src_name), {})[d] = (d, o, h, l, c, v)
+
+    candidates = sorted(
+        by_source, key=lambda s: (_ETF_FALLBACK_PRIORITY.get(s, 99), s)
+    )
+    if local_latest is None:
+        for src_name in candidates:
+            ordered = [by_source[src_name][d] for d in sorted(by_source[src_name])]
+            if any(float(r[4]) > 0 for r in ordered):
+                return ordered, src_name, 1.0
+        return [], None, None
+
+    local_close: dict[_date, float] = {}
+    for r in local_rows:
+        if r[4] is not None and not pd.isna(r[4]) and float(r[4]) > 0:
+            local_close[r[0]] = float(r[4])
+
+    for src_name in candidates:
+        src_map = by_source[src_name]
+        new_dates = sorted(d for d in src_map if d > local_latest)
+        if not new_dates:
+            continue
+        overlap: list[tuple[_date, float, float]] = []
+        for d, r in src_map.items():
+            if d > local_latest:
+                continue
+            lc = local_close.get(d)
+            fc = float(r[4])
+            if lc is not None and fc > 0:
+                overlap.append((d, lc, fc))
+        if not overlap:
+            continue
+        overlap.sort(key=lambda item: item[0])
+        ratios = [lc / fc for _, lc, fc in overlap[-_REANCHOR_OVERLAP_DAYS:]]
+        ratio = float(statistics.median(ratios))
+        if not (math.isfinite(ratio) and 0.0 < ratio < 1e6):
+            continue
+        scaled = [
+            (
+                src_map[d][0],
+                _scale_price(src_map[d][1], ratio),
+                _scale_price(src_map[d][2], ratio),
+                _scale_price(src_map[d][3], ratio),
+                _scale_price(src_map[d][4], ratio),
+                src_map[d][5],
+            )
+            for d in new_dates
+        ]
+        return scaled, src_name, ratio
+    return [], None, None
 
 
 def _load_currency(conn: psycopg.Connection, symbol: str, source: str) -> str:
@@ -281,30 +372,83 @@ def _load_raw(
             if global_latest is not None and (
                 local_latest is None or global_latest > local_latest
             ):
-                if local_latest is None:
-                    cur.execute(
-                        f"SELECT trade_date, open, high, low, close, volume FROM {table}"
-                        f" WHERE {key_column} = %s AND adjust = %s"
-                        " ORDER BY trade_date",
-                        (symbol, adjust),
-                    )
+                if source.startswith("etf_"):
+                    fb_rows: list[tuple] = []
+                    if local_latest is None:
+                        cur.execute(
+                            f"SELECT source, trade_date, open, high, low, close, volume FROM {table}"
+                            f" WHERE {key_column} = %s AND adjust = %s"
+                            " ORDER BY trade_date",
+                            (symbol, adjust),
+                        )
+                        fb_rows.extend(cur.fetchall())
+                        cur.execute(
+                            "SELECT source, trade_date, open, high, low, close, volume"
+                            " FROM bp_index_quote_daily"
+                            " WHERE symbol = %s AND source <> %s AND adjust = %s"
+                            " ORDER BY trade_date",
+                            (symbol, source, adjust),
+                        )
+                        fb_rows.extend(cur.fetchall())
+                    else:
+                        lookback_start = local_latest - timedelta(days=_REANCHOR_LOOKBACK_DAYS)
+                        cur.execute(
+                            f"SELECT source, trade_date, open, high, low, close, volume FROM {table}"
+                            f" WHERE {key_column} = %s AND adjust = %s"
+                            " AND trade_date >= %s ORDER BY trade_date",
+                            (symbol, adjust, lookback_start),
+                        )
+                        fb_rows.extend(cur.fetchall())
+                        cur.execute(
+                            "SELECT source, trade_date, open, high, low, close, volume"
+                            " FROM bp_index_quote_daily"
+                            " WHERE symbol = %s AND source <> %s AND adjust = %s"
+                            " AND trade_date >= %s ORDER BY trade_date",
+                            (symbol, source, adjust, lookback_start),
+                        )
+                        fb_rows.extend(cur.fetchall())
+                    scaled, fb_src, ratio = _reanchor_etf_fallback(rows, fb_rows, local_latest)
+                    if scaled:
+                        seen = {r[0] for r in rows}
+                        for extra in scaled:
+                            if extra[0] not in seen:
+                                rows.append(extra)
+                                seen.add(extra[0])
+                        rows.sort(key=lambda r: r[0])
+                        logger.warning(
+                            "%s@%s: 配置 source 最新 %s，使用 fallback(%s, ratio=%.6f) 重锚补到 %s",
+                            symbol, source, local_latest, fb_src, ratio or 1.0, rows[-1][0],
+                        )
+                    else:
+                        logger.warning(
+                            "%s@%s: 配置 source 最新 %s，虽检测到更新行(%s)但无重叠日可安全重锚，跳过拼接以防跨源跳空",
+                            symbol, source, local_latest, global_latest,
+                        )
                 else:
-                    cur.execute(
-                        f"SELECT trade_date, open, high, low, close, volume FROM {table}"
-                        f" WHERE {key_column} = %s AND adjust = %s"
-                        " AND trade_date > %s ORDER BY trade_date",
-                        (symbol, adjust, local_latest),
+                    if local_latest is None:
+                        cur.execute(
+                            f"SELECT trade_date, open, high, low, close, volume FROM {table}"
+                            f" WHERE {key_column} = %s AND adjust = %s"
+                            " ORDER BY trade_date",
+                            (symbol, adjust),
+                        )
+                    else:
+                        cur.execute(
+                            f"SELECT trade_date, open, high, low, close, volume FROM {table}"
+                            f" WHERE {key_column} = %s AND adjust = %s"
+                            " AND trade_date > %s ORDER BY trade_date",
+                            (symbol, adjust, local_latest),
+                        )
+                    seen = {r[0] for r in rows}
+                    for extra in cur.fetchall():
+                        if extra[0] not in seen:
+                            rows.append(extra)
+                            seen.add(extra[0])
+                    rows.sort(key=lambda r: r[0])
+                    logger.warning(
+                        "%s@%s: 配置 source 最新 %s，使用同表 fallback source 补到 %s",
+                        symbol, source, local_latest, global_latest,
                     )
-                seen = {r[0] for r in rows}
-                for extra in cur.fetchall():
-                    if extra[0] not in seen:
-                        rows.append(extra)
-                        seen.add(extra[0])
-                rows.sort(key=lambda r: r[0])
-                logger.warning(
-                    "%s@%s: 配置 source 最新 %s，使用同表 fallback source 补到 %s",
-                    symbol, source, local_latest, global_latest,
-                )
         else:
             cur.execute(
                 """

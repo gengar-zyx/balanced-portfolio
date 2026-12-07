@@ -104,12 +104,13 @@ class Channel:
         sleep: Callable[[float], None] = time.sleep,
         transport: Any | None = None,
         bucket: TokenBucket | None = None,
+        metrics: SourceMetrics | None = None,
     ) -> None:
         self.source = source
         self.channel_kind = channel_kind
         self.proxy = proxy
         self.timeout = timeout
-        self.metrics = SourceMetrics()
+        self.metrics = metrics if metrics is not None else SourceMetrics()
         self._max_failures = max_failures
         self._cooldown = cooldown
         self._clock = clock
@@ -214,6 +215,8 @@ class ChannelManager:
         self._sources = dict(sources or SOURCES)
         self._channels: dict[str, Channel] = {}
         self._buckets: dict[str, TokenBucket] = {}
+        self._metrics: dict[str, SourceMetrics] = {}
+        self._channel_kinds: dict[str, str] = {}
         self._proxy_for = {
             "direct": None,
             "relay_sg": config.relay_sg,
@@ -236,23 +239,28 @@ class ChannelManager:
             raise KeyError(f"未注册源: {source}")
         proxy, kind = self._proxy(spec.channel)
         bucket = self._buckets.setdefault(spec.name, TokenBucket(spec.rate_per_sec))
+        metrics = self._metrics.setdefault(spec.name, SourceMetrics())
+        self._channel_kinds[spec.name] = kind
         channel = Channel(
             spec.name,
             channel_kind=kind,
             proxy=proxy,
             rate_per_sec=spec.rate_per_sec,
             bucket=bucket,
+            metrics=metrics,
         )
         self._channels[source] = channel
         return channel
 
     def spawn(self, source: str) -> Channel:
-        """为多线程抓取创建独立会话（共享同源全局限速桶，防限流）。"""
+        """为多线程抓取创建独立会话（共享同源全局限速桶与指标计数）。"""
         spec = self._sources.get(source)
         if spec is None:
             raise KeyError(f"未注册源: {source}")
         proxy, kind = self._proxy(spec.channel)
         bucket = self._buckets.setdefault(spec.name, TokenBucket(spec.rate_per_sec))
+        metrics = self._metrics.setdefault(spec.name, SourceMetrics())
+        self._channel_kinds[spec.name] = kind
         return Channel(
             spec.name,
             channel_kind=kind,
@@ -260,10 +268,36 @@ class ChannelManager:
             rate_per_sec=spec.rate_per_sec,
             bucket=bucket,
             transport=None,
+            metrics=metrics,
         )
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         return {
-            name: {"channel": ch.channel_kind, **ch.metrics.snapshot()}
-            for name, ch in self._channels.items()
+            name: {"channel": self._channel_kinds.get(name, "direct"), **metrics.snapshot()}
+            for name, metrics in self._metrics.items()
         }
+
+
+def diff_snapshots(
+    before: Mapping[str, Mapping[str, Any]],
+    after: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """计算单波次期间各源的增量请求指标，仅返回本波次实际发生过请求的源。"""
+    delta: dict[str, dict[str, Any]] = {}
+    for name, cur in after.items():
+        prev = before.get(name) or {}
+        attempts = max(0, int(cur.get("attempts") or 0) - int(prev.get("attempts") or 0))
+        if attempts <= 0:
+            continue
+        delta[name] = {
+            "channel": str(cur.get("channel") or "direct"),
+            "attempts": attempts,
+            "ok": max(0, int(cur.get("ok") or 0) - int(prev.get("ok") or 0)),
+            "failed": max(0, int(cur.get("failed") or 0) - int(prev.get("failed") or 0)),
+            "banned_count": max(
+                0, int(cur.get("banned_count") or 0) - int(prev.get("banned_count") or 0)
+            ),
+            "avg_latency_ms": cur.get("avg_latency_ms"),
+            "p95_latency_ms": cur.get("p95_latency_ms"),
+        }
+    return delta

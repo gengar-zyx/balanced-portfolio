@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from bp_etl.channels import ChannelManager
+from bp_etl.channels import ChannelManager, diff_snapshots
 from bp_etl.config import EtlConfig
 from bp_etl.health import (
     RunRecord,
@@ -124,6 +124,7 @@ class Orchestrator:
         self._write_enabled = config.write_enabled if write_enabled is None else write_enabled
         self._last_retry: dict[tuple[str, str], datetime] = {}
         self._legacy_clean_last: datetime | None = None
+        self._source_health_totals: dict[tuple[date, str, str, str], dict[str, Any]] = {}
         # backlog 历史日期保留上限（自然日）：**默认关闭 = 永不丢弃**（None）。
         # 长假/源故障导致缺口 >5 天时，静默丢弃会留下永久空洞，必须保持跨日无限
         # 重试语义。仅当显式设置 BP_ETL_BACKLOG_MAX_AGE_DAYS>0 才丢弃超期日期，
@@ -239,10 +240,12 @@ class Orchestrator:
                     return result
                 # 验证模式（源大面积降级时）：不再抓取，直接按库内当日覆盖判定是否追平；
                 # 用于已由回退/因子路径补齐后，让 state 正常推进（否则会永远卡在"未追平"）。
+                before_channels = self.channels.snapshot()
                 if (os.getenv("BP_ETL_VERIFY_ONLY") or "off").strip().lower() in ("1", "on", "true", "yes"):
                     rows = []
                 else:
                     rows = runner.fetch(adjust, codes, trade_date, self.channels)
+                channel_delta = diff_snapshots(before_channels, self.channels.snapshot())
                 expected = len(codes)
                 expected_fn = getattr(runner, "expected_count", None)
                 if callable(expected_fn):
@@ -250,7 +253,10 @@ class Orchestrator:
                         expected = int(expected_fn(conn, trade_date, adjust) or expected)
                     except TypeError:
                         expected = int(expected_fn(conn, trade_date) or expected)
-                return self._persist(conn, spec, result, codes, rows, now, expected)
+                return self._persist(
+                    conn, spec, result, codes, rows, now, expected,
+                    channel_delta=channel_delta,
+                )
             finally:
                 self._unlock(conn, dataset)
 
@@ -331,6 +337,7 @@ class Orchestrator:
         rows: Sequence[Any],
         now: datetime,
         expected_count: int | None = None,
+        channel_delta: dict[str, dict[str, Any]] | None = None,
     ) -> WaveResult:
         expected = expected_count if expected_count is not None else len(codes)
         trade_date = result.trade_date
@@ -407,7 +414,9 @@ class Orchestrator:
         run.detail = {"adjust": result.adjust, "missing": len(missing), "issues": len(issues)}
         finish_run(conn, run_id, run)
         record_issues(conn, issues)
-        self._record_source_health(conn, spec, trade_date, report.coverage)
+        self._record_source_health(
+            conn, spec, trade_date, report.coverage, channel_delta=channel_delta
+        )
 
         if report.ok:
             if self._write_enabled:
@@ -561,17 +570,53 @@ class Orchestrator:
             )
 
     def _record_source_health(
-        self, conn: Any, spec: DatasetSpec, trade_date: date, coverage: float
+        self,
+        conn: Any,
+        spec: DatasetSpec,
+        trade_date: date,
+        coverage: float,
+        *,
+        channel_delta: dict[str, dict[str, Any]] | None = None,
     ) -> None:
-        snapshot = self.channels.snapshot()
+        """按 dataset 隔离记录源健康指标。
+
+        只写入本波次实际发生过请求的源（delta.attempts > 0），并在同一进程内按
+        (trade_date, dataset, source, channel) 累计同日多波次（bfq + hfq / 重试），
+        杜绝把 a_stock 的 sina_kline/tencent_qt 计数抄写到 fund_nav / legacy_index。
+        """
+        snapshot = (
+            channel_delta
+            if channel_delta is not None
+            else {
+                name: data
+                for name, data in self.channels.snapshot().items()
+                if int(data.get("attempts") or 0) > 0
+            }
+        )
         for source_name, data in snapshot.items():
+            channel = str(data.get("channel") or "direct")
+            if channel_delta is not None:
+                key = (trade_date, spec.name, source_name, channel)
+                acc = self._source_health_totals.setdefault(
+                    key,
+                    {"attempts": 0, "ok": 0, "failed": 0, "banned_count": 0},
+                )
+                acc["attempts"] += int(data.get("attempts") or 0)
+                acc["ok"] += int(data.get("ok") or 0)
+                acc["failed"] += int(data.get("failed") or 0)
+                acc["banned_count"] += int(data.get("banned_count") or 0)
+                acc["avg_latency_ms"] = data.get("avg_latency_ms")
+                acc["p95_latency_ms"] = data.get("p95_latency_ms")
+                payload = dict(acc)
+            else:
+                payload = dict(data)
             record_source_health(
                 conn,
                 stat_date=trade_date,
                 dataset=spec.name,
                 source=source_name,
-                channel=str(data.get("channel") or "direct"),
-                snapshot=data,
+                channel=channel,
+                snapshot=payload,
                 coverage_today=coverage,
             )
 

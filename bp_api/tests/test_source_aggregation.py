@@ -313,3 +313,26 @@ def test_dxy_em_falls_back_to_crypto_yfinance():
             "dxy_em", "DX-Y.NYB", date(2026, 11, 26), date(2026, 11, 27), {}
         )
     assert float(df["close"].iloc[-1]) == 105.8
+
+
+def test_etf_sina_falls_back_to_etf_tx_with_bfq_when_lagging():
+    """etf_sina 作为主源滞后 1 日时，降级 etf_tx(bfq) 并按重叠日重锚补齐尾部。"""
+    assert src.AGGREGATE_CHAINS["etf_sina"] == ["etf_tx"]
+    seen_extra: list[dict] = []
+
+    def fake_sina(sym, s, e, ex):
+        return _df([date(2026, 12, 3), date(2026, 12, 4)], [6.00, 6.06])
+
+    def fake_tx(sym, s, e, ex):
+        seen_extra.append(dict(ex))
+        return _df([date(2026, 12, 4), date(2026, 12, 7)], [6.06, 6.12])
+
+    sina_lag = dataclasses.replace(src.SOURCES["etf_sina"], fetch=fake_sina)
+    tx_ok = dataclasses.replace(src.SOURCES["etf_tx"], fetch=fake_tx)
+    with patch.dict(src.SOURCES, {"etf_sina": sina_lag, "etf_tx": tx_ok}):
+        df = src.fetch_with_fallback(
+            "etf_sina", "159934", date(2026, 12, 3), date(2026, 12, 7), {"adjust": "hfq"}
+        )
+    assert seen_extra == [{"adjust": "bfq"}]
+    assert list(df["trade_date"]) == [date(2026, 12, 3), date(2026, 12, 4), date(2026, 12, 7)]
+    assert float(df["close"].iloc[-1]) == pytest.approx(6.12)

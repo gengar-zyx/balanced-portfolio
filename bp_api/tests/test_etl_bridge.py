@@ -1,6 +1,10 @@
 """L3 桥接测试：ETL 资产清洗路由、目标清单并集、状态统计路由。"""
 from __future__ import annotations
 
+from datetime import date
+
+import pytest
+
 from bp_api.quant import cleaning
 from bp_api import repositories
 
@@ -90,3 +94,57 @@ def test_seed_script_kind_map() -> None:
     spec.loader.exec_module(module)  # type: ignore[union-attr]
     assert set(module.KIND_SQL) == {"a_stock", "hk_stock", "etf"}
     assert module.KIND_SQL["hk_stock"][2] == "HKD"
+
+
+def test_etf_fallback_reanchors_by_overlap_median_and_prevents_seam_jump() -> None:
+    """东财 hfq 基准与腾讯 hfq 基准绝对价相差常数倍时，跨表兜底必须按重叠日重锚。"""
+    d1, d2, d3, d4 = date(2026, 12, 2), date(2026, 12, 3), date(2026, 12, 4), date(2026, 12, 7)
+    # 主源（etf_em，绝对基准 4.0）：仅到 12-04
+    em_rows = [
+        (d1, 3.98, 4.02, 3.96, 4.00, 1000),
+        (d2, 4.00, 4.06, 3.99, 4.04, 1100),
+        (d3, 4.04, 4.10, 4.02, 4.08, 1200),
+    ]
+    # v3 表（tencent_etf_kline，绝对基准 1.0，仅为东财的 1/4）：已到 12-07（涨 1%）
+    tx_rows = [
+        ("tencent_etf_kline", d1, 0.995, 1.005, 0.99, 1.00, 1000),
+        ("tencent_etf_kline", d2, 1.00, 1.015, 0.9975, 1.01, 1100),
+        ("tencent_etf_kline", d3, 1.01, 1.025, 1.005, 1.02, 1200),
+        ("tencent_etf_kline", d4, 1.02, 1.035, 1.015, 1.0302, 1300),
+    ]
+    # 查询顺序：bp_etf_quote_daily(主source) -> bp_index_quote_daily(主source)
+    # -> max(bp_etf) -> max(bp_index) -> fallback(bp_etf) -> fallback(bp_index)
+    conn = FakeConn([[], em_rows, [(d4,)], [(d3,)], tx_rows, []])
+    df = cleaning._load_raw(conn, "512890", "etf_em", "hfq")
+    assert list(df.index) == [d1, d2, d3, d4]
+    # ratio = 4.0 → 12-07 close 必须重锚到 1.0302 * 4 = 4.1208，而非直接拼入 1.0302（假暴跌 75%）
+    assert df.loc[d4, "close"] == pytest.approx(4.1208, rel=1e-6)
+    assert df.loc[d4, "open"] == pytest.approx(4.08, rel=1e-6)
+    assert df.loc[d4, "volume"] == 1300
+
+
+def test_etf_fallback_skips_when_no_overlap_day() -> None:
+    """无重叠交易日时必须拒绝盲拼，避免未知复权基准造成假跳空。"""
+    d1, d2 = date(2026, 12, 4), date(2026, 12, 7)
+    em_rows = [(d1, 4.0, 4.1, 3.9, 4.08, 1000)]
+    tx_rows_no_overlap = [("tencent_etf_kline", d2, 1.02, 1.04, 1.01, 1.03, 1300)]
+    conn = FakeConn([[], em_rows, [(d2,)], [(d1,)], tx_rows_no_overlap, []])
+    df = cleaning._load_raw(conn, "512890", "etf_em", "hfq")
+    assert list(df.index) == [d1]
+    assert df.loc[d1, "close"] == pytest.approx(4.08)
+
+
+def test_etf_fallback_prefers_highest_priority_coherent_source() -> None:
+    """多 fallback 源并存时按优先级择一连贯源重锚，不混拼不同基准。"""
+    d1, d2 = date(2026, 12, 4), date(2026, 12, 7)
+    local_rows = [(d1, 10.0, 10.0, 10.0, 10.0, 100)]
+    fb_rows = [
+        ("em_kline:anchored", d1, 5.0, 5.0, 5.0, 5.0, 100),
+        ("em_kline:anchored", d2, 5.5, 5.5, 5.5, 5.5, 100),      # +10%
+        ("tencent_etf_kline", d1, 2.0, 2.0, 2.0, 2.0, 100),
+        ("tencent_etf_kline", d2, 2.02, 2.02, 2.02, 2.02, 100),  # +1%（优先级更高）
+    ]
+    scaled, src_name, ratio = cleaning._reanchor_etf_fallback(local_rows, fb_rows, d1)
+    assert src_name == "tencent_etf_kline"
+    assert ratio == pytest.approx(5.0)
+    assert len(scaled) == 1 and scaled[0][4] == pytest.approx(10.10)

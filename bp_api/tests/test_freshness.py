@@ -579,3 +579,32 @@ def test_stored_missing_ignored_when_derived_newer() -> None:
     )
     assert item["as_of"] == "2026-11-27"
     assert item["status"] == "ok", item
+
+
+def test_clean_pool_freshness_separates_backtest_pool_from_v3_datasets(monkeypatch) -> None:
+    """回测清洗池新鲜度应独立于 v3 宽表，直接暴露分类前沿日与滞后标的（如 159934@etf_sina）。"""
+    rows = [
+        ("512890", "etf_em", "etf", dt.date(2026, 11, 27)),
+        ("513500", "etf_em", "etf", dt.date(2026, 11, 27)),
+        ("159934", "etf_sina", "etf", dt.date(2026, 11, 26)),
+        ("000300", "cn_index_em", "index", dt.date(2026, 11, 27)),
+    ]
+    monkeypatch.setattr(freshness, "_derive_rows", lambda conn, sql, params=(): rows)
+    pool = freshness._load_clean_pool_freshness(
+        SimpleNamespace(), dt.date(2026, 11, 27), list(DAYS)
+    )
+    assert pool["frontier_date"] == "2026-11-27"
+    assert pool["total"] == 4
+    assert pool["up_to_date"] == 3
+    assert pool["stale_count"] == 1
+    assert pool["by_category"]["etf"] == {
+        "total": 3, "up_to_date": 2, "stale_count": 1, "frontier_date": "2026-11-27",
+    }
+    assert pool["stale_assets"] == [
+        {
+            "asset_key": "159934@etf_sina",
+            "category": "etf",
+            "last_clean_date": "2026-11-26",
+            "lag_trading_days": 1,
+        }
+    ]

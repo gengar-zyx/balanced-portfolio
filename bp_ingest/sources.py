@@ -986,6 +986,9 @@ AGGREGATE_CHAINS: dict[str, list[str]] = {
     "hk_index_em": ["hk_index_sina"],
     "global_index_em": ["global_index_sina", "global_index_yfinance", "us_sina"],
     "etf_em": ["etf_tx"],
+    # 新浪 ETF 自身返回原始不复权价（不纳入 etf_em 的 hfq 链）；但作为主源滞后/失败时
+    # 可降级腾讯不复权口径（fetch_with_fallback 内显式切 adjust="bfq" 并做重叠日重锚）。
+    "etf_sina": ["etf_tx"],
     "crypto_yfinance": ["btc_cme_sina"],
     "dxy_em": ["crypto_yfinance"],
 }
@@ -1122,7 +1125,13 @@ def fetch_with_fallback(
 
     for fb in chain:
         try:
-            df = get_adapter(fb).fetch(symbol, start, end, extra)
+            # etf_sina 原生返回不复权价；降级 etf_tx 时显式切 bfq，保持同复权口径后再重锚
+            fb_extra = (
+                {**extra, "adjust": "bfq"}
+                if source == "etf_sina" and fb == "etf_tx"
+                else extra
+            )
+            df = get_adapter(fb).fetch(symbol, start, end, fb_extra)
         except Exception as exc:  # noqa: BLE001
             # 判据与 probe 端点同源(classify_probe_error), 避免两处各写一份而分叉:
             # 429/5xx/超时/掐断都算「重试有意义」, 上游 4xx 与未知异常不算。
