@@ -18,11 +18,16 @@ backtest.py 反向 import —— 两处同源, 改一处即改另一处。本模
 
 from __future__ import annotations
 
+import math
 from datetime import date
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+# 窗口内允许偶发停牌/跨市场假日/单日行情缺口的最低真实收盘覆盖比例(默认 90%,
+# 如 156 日滚动窗允许最多 15 个内部缺口日, 不再因缺 1 天就整整封杀 156 天)。
+DEFAULT_MIN_COVERAGE_RATIO = 0.90
 
 
 def union_calendar(prices: pd.DataFrame) -> list:
@@ -55,11 +60,15 @@ def available_at(
     end_idx: int,
     lookback: int,
     min_window: int,
+    min_coverage_ratio: float = DEFAULT_MIN_COVERAGE_RATIO,
 ) -> list[str]:
     """在 end_idx 这一天可参与优化的成分。
 
-    与 backtest.available_assets 同源: 要求窗口长度 >= min_window, 且该成分在窗口内
-    **每一个**交易日都是真实收盘(cum_valid 差值 == 窗口长度)。
+    与 backtest.available_assets / basket.available_assets 同源。
+    准入需同时满足三条(严格仅使用 <= end_idx 的数据, 无未来函数):
+      1. 窗口实际长度 m >= min_window;
+      2. 该成分在窗口起点 a 处已上市(cum_valid[a] >= 1, 避免未上市前导 NaN 稀释方差);
+      3. 该成分在窗口 [a, b] 内的真实收盘日数 >= max(min_window, ceil(m * min_coverage_ratio))。
     """
     if end_idx < 1:
         return []
@@ -68,7 +77,13 @@ def available_at(
     if m < min_window:
         return []
     cnt = cum_valid[b] - (cum_valid[a - 1] if a > 0 else 0)
-    return [asset for i, asset in enumerate(assets) if cnt[i] == m]
+    listed_by_start = cum_valid[a] >= 1
+    required = max(min_window, math.ceil(m * min_coverage_ratio))
+    return [
+        asset
+        for i, asset in enumerate(assets)
+        if listed_by_start[i] and cnt[i] >= required
+    ]
 
 
 def cum_valid_counts(prices_aligned: pd.DataFrame) -> np.ndarray:

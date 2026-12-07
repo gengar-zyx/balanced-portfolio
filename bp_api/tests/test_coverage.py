@@ -13,7 +13,13 @@ import pandas as pd
 import pytest
 
 from bp_api.quant.backtest import run_backtest
-from bp_api.quant.coverage import compute_coverage, effective_min_window, union_calendar
+from bp_api.quant.coverage import (
+    available_at,
+    compute_coverage,
+    cum_valid_counts,
+    effective_min_window,
+    union_calendar,
+)
 
 
 def _panel(n_days: int, late_start: dict[str, int] | None = None, start="2020-01-01"):
@@ -174,6 +180,51 @@ def test_union_calendar_merges_disjoint_dates():
     b = pd.Series([1.0, 2.0], index=[date(2020, 1, 3), date(2020, 1, 7)])
     cal = union_calendar(pd.DataFrame({"a@s": a, "b@s": b}))
     assert cal == [date(2020, 1, 2), date(2020, 1, 3), date(2020, 1, 6), date(2020, 1, 7)]
+
+
+def test_single_day_internal_gap_does_not_evict_asset():
+    """已上市成分在 156 日窗内偶发单日/少量缺口(<=10%)时, 不得被封杀踢出 156 天。"""
+    prices, dates = _panel(400)
+    # 模拟 512890 / 513500 线上单日缺口与少量跨市场假日缺口
+    prices.iloc[200, prices.columns.get_loc("EARLY1@s")] = np.nan
+    prices.iloc[210:215, prices.columns.get_loc("EARLY2@s")] = np.nan
+    cum_valid = cum_valid_counts(prices)
+    assets = list(prices.columns)
+
+    for end_idx in range(156, len(dates)):
+        avail = available_at(assets, cum_valid, end_idx, lookback=156, min_window=60)
+        assert "EARLY1@s" in avail, f"单日缺口在 end_idx={end_idx} 误踢出 EARLY1@s"
+        assert "EARLY2@s" in avail, f"5日缺口在 end_idx={end_idx} 误踢出 EARLY2@s"
+
+
+def test_prolonged_internal_gap_still_excludes_asset():
+    """窗口内长期停牌/缺失(>10%, 如 156 日缺 25 日)仍须剔除, 避免方差被 0 收益严重稀释。"""
+    prices, dates = _panel(400)
+    prices.iloc[200:225, prices.columns.get_loc("EARLY1@s")] = np.nan  # 缺 25 日 > 15
+    cum_valid = cum_valid_counts(prices)
+    assets = list(prices.columns)
+
+    # 窗口包含完整 25 天缺口时 cnt=131 < ceil(156*0.9)=141 → 应剔除
+    avail_during = available_at(assets, cum_valid, 250, lookback=156, min_window=60)
+    assert "EARLY1@s" not in avail_during
+    assert "EARLY2@s" in avail_during
+
+    # 缺口滑出窗口(残余 <=15 天)后自动恢复准入
+    avail_after = available_at(assets, cum_valid, 390, lookback=156, min_window=60)
+    assert "EARLY1@s" in avail_after
+
+
+def test_late_lister_cannot_enter_before_window_start_even_when_count_exceeds_90pct():
+    """晚上市标的即使窗口内真实收盘日数已 >=90%, 只要窗口起点尚未上市(前导 NaN)仍不得提前准入。"""
+    prices, dates = _panel(400, late_start={"LATE@s": 100})
+    cum_valid = cum_valid_counts(prices)
+    assets = list(prices.columns)
+
+    # end_idx=250 → 窗口 [95, 250] 长度 156, LATE 在 [100, 250] 有 151 天(>=141),
+    # 但起点 a=95 处尚未上市(cum_valid[95]==0) → 必须拦截, 避免前导 NaN 稀释方差
+    assert "LATE@s" not in available_at(assets, cum_valid, 250, lookback=156, min_window=60)
+    # end_idx=255 → 窗口 [100, 255], 起点 a=100 已上市且满 156 天 → 正式准入
+    assert "LATE@s" in available_at(assets, cum_valid, 255, lookback=156, min_window=60)
 
 
 # ---------------------------------------------------------------------------

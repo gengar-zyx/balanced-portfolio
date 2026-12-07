@@ -84,6 +84,23 @@ def test_no_lookahead_with_internal_gap(synthetic_prices):
                        res2.nav["nav"].loc[gap].values, atol=1e-9)
 
 
+def test_single_day_gap_does_not_zero_out_risk_parity_weight(synthetic_prices):
+    """回归: 成分偶发 1 天缺失(停牌/数据源漏行)时, 全风险平价不得将其目标权重清零 156 天。"""
+    prices, bench, _ = synthetic_prices
+    p = prices.copy()
+    p.iloc[220, p.columns.get_loc("A0@s")] = np.nan
+
+    res = run_backtest(
+        prices=p, benchmark=bench, quadrant_assets=None,
+        method="all_risk_parity", ratio="sortino",
+        lookback=156, min_window=60, rebalance_band=0.05,
+        risk_free=0.0, trading_days=244,
+    )
+    assert float(res.daily_weights["A0@s"].min()) > 0.0
+    for rb in res.rebalances:
+        assert rb.target_weights["A0@s"] > 0.0
+
+
 def test_effective_start_respects_user_start(synthetic_prices):
     prices, bench, quadrant_assets = synthetic_prices
     user_start = prices.index[400]
