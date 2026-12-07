@@ -71,15 +71,19 @@ def load_env() -> dict:
     return values
 
 
-def db_conn() -> psycopg.Connection:
+def _db_params() -> dict:
     env = load_env()
-    conn = psycopg.connect(
-        host=os.getenv("BP_ETL_DB_HOST") or "127.0.0.1",
-        port=int(env.get("PGPORT", "5432")),
-        dbname=env.get("PGDATABASE", "postgres"),
-        user=env.get("PGUSER", "postgres"),
-        password=env.get("PGPASSWORD", ""),
-    )
+    return {
+        "host": os.getenv("BP_ETL_DB_HOST") or os.getenv("PGHOST") or env.get("PGHOST") or "127.0.0.1",
+        "port": int(os.getenv("PGPORT") or env.get("PGPORT") or "5432"),
+        "dbname": os.getenv("PGDATABASE") or env.get("PGDATABASE") or "postgres",
+        "user": os.getenv("PGUSER") or env.get("PGUSER") or "postgres",
+        "password": os.getenv("PGPASSWORD") or env.get("PGPASSWORD") or "",
+    }
+
+
+def db_conn() -> psycopg.Connection:
+    conn = psycopg.connect(**_db_params())
     with conn.cursor() as cur:
         cur.execute("SET synchronous_commit = off")
     conn.commit()

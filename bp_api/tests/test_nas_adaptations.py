@@ -850,3 +850,22 @@ def test_legacy_assets_and_watchdog_celery_tasks_and_schedules(monkeypatch):
         monkeypatch.delenv("BP_ENABLE_DAILY_AUDIT_SCHEDULE", raising=False)
         monkeypatch.delenv("BP_ENABLE_WATCHDOG_SCHEDULE", raising=False)
         importlib.reload(celery_mod)
+
+
+def test_etf_quotes_db_params_respects_container_env(monkeypatch):
+    from scripts import etf_quotes
+
+    monkeypatch.setattr(etf_quotes, "load_env", lambda: {})
+    monkeypatch.delenv("BP_ETL_DB_HOST", raising=False)
+    monkeypatch.setenv("PGHOST", "db")
+    monkeypatch.setenv("PGPORT", "5433")
+    monkeypatch.setenv("PGDATABASE", "balanced_portfolio")
+    monkeypatch.setenv("PGUSER", "bp_user")
+    monkeypatch.setenv("PGPASSWORD", "secret_pw")
+    assert etf_quotes._db_params() == {
+        "host": "db",
+        "port": 5433,
+        "dbname": "balanced_portfolio",
+        "user": "bp_user",
+        "password": "secret_pw",
+    }
