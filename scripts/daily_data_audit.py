@@ -594,12 +594,32 @@ def load_freshness(conn: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 体检编排（纯计算 + 只读查询；写库在 persist）
 # ---------------------------------------------------------------------------
+def _etl_mode() -> str:
+    """读取显式配置的 BP_ETL_MODE（未设置返回空串，维持严格体检语义）。"""
+    return (os.getenv("BP_ETL_MODE") or "").strip().lower()
+
+
+def _etl_skipped_datasets() -> set[str]:
+    raw = os.getenv("BP_ETL_SKIP_DATASETS") or ""
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _v3_skip_reason(dataset: str, mode: str, skipped_datasets: set[str]) -> Optional[str]:
+    if mode in ("off", "shadow"):
+        return f"etl_mode_{mode}"
+    if dataset in skipped_datasets:
+        return "etl_skipped_dataset"
+    return None
+
+
 def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
     """执行全部检查，返回可序列化报告（不写库）。"""
     reference = reference or default_reference_date()
     expected = expected_trade_date(conn, reference) or reference
     checks: list[AuditCheck] = []
     master_counts: dict[str, Optional[int]] = {}
+    etl_mode = _etl_mode()
+    etl_skipped = _etl_skipped_datasets()
 
     # 1) v3 四类（A 股/港股/ETF/基金）：as_of 时效 + 覆盖率
     for dataset, adjust in (
@@ -611,19 +631,42 @@ def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
         state_as_of = load_dataset_state(conn, dataset, adjust)
         raw_as_of = load_raw_max(conn, dataset, adjust)
         as_of = max([day for day in (state_as_of, raw_as_of) if day is not None], default=None)
-        if as_of is None and dataset in MASTER_COUNT_SQL:
+        skip_reason = _v3_skip_reason(dataset, etl_mode, etl_skipped)
+        if skip_reason is not None and (as_of is None or as_of < expected):
+            skip_detail = {
+                "skipped": True,
+                "reason": skip_reason,
+                "as_of": as_of.isoformat() if as_of else None,
+                "expected_date": expected.isoformat(),
+                "state_as_of": state_as_of.isoformat() if state_as_of else None,
+            }
+            checks.append(
+                AuditCheck(dataset, f"as_of_lag_trading_days[{adjust}]", None, 0, "warn", skip_detail)
+            )
+            checks.append(
+                AuditCheck(
+                    dataset,
+                    f"coverage[{adjust}]",
+                    None,
+                    COVERAGE_THRESHOLDS[dataset],
+                    "warn",
+                    {"skipped": True, "reason": skip_reason},
+                )
+            )
+            continue
+        if (as_of is None or as_of < expected) and dataset in MASTER_COUNT_SQL:
             if dataset not in master_counts:
                 master_counts[dataset] = load_master_count(conn, dataset)
             if master_counts[dataset] == 0:
                 # 与 bp_etl empty_universe 跳过及 admin_tasks._is_empty_master 同口径：
-                # 未初始化主表的数据集降级为 warn（不触发每日红卡错误告警）。
+                # 未初始化主表的数据集（含残留旧行）降级为 warn（不触发每日红卡错误告警）。
                 skip_detail = {
                     "skipped": True,
                     "reason": "empty_master",
                     "master_count": 0,
-                    "as_of": None,
+                    "as_of": as_of.isoformat() if as_of else None,
                     "expected_date": expected.isoformat(),
-                    "state_as_of": None,
+                    "state_as_of": state_as_of.isoformat() if state_as_of else None,
                 }
                 checks.append(
                     AuditCheck(dataset, f"as_of_lag_trading_days[{adjust}]", None, 0, "warn", skip_detail)

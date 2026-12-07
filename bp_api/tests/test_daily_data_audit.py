@@ -436,3 +436,46 @@ def test_load_latest_run_coverage_prefers_expected_trade_date(
     assert cov == pytest.approx(0.998)
     assert run_date == D
     assert len(seen) == 1
+
+
+def test_audit_downgrades_v3_datasets_when_etl_mode_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BP_ETL_MODE=off/shadow 时，v3 四类（含 fund_nav）降级 warn，不发每日红卡。"""
+    _patch_healthy(monkeypatch)
+    monkeypatch.setenv("BP_ETL_MODE", "off")
+    monkeypatch.setattr(ada, "load_dataset_state", lambda conn, ds, adj: None)
+    monkeypatch.setattr(ada, "load_raw_max", lambda conn, ds, adj: None)
+    report = ada.audit(object(), reference=D)
+    assert report["summary"]["error"] == 0
+    assert report["exit_code"] == 0
+    by_key = {(c["dataset"], c["metric"]): c for c in report["checks"]}
+    assert by_key[("fund_nav", "as_of_lag_trading_days[nav]")]["status"] == "warn"
+    assert by_key[("fund_nav", "as_of_lag_trading_days[nav]")]["detail"]["reason"] == "etl_mode_off"
+    assert by_key[("a_stock", "coverage[bfq]")]["status"] == "warn"
+
+
+def test_audit_downgrades_skipped_and_stale_empty_master_datasets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BP_ETL_SKIP_DATASETS 显式跳过或主表已空但残留旧行（as_of < expected）时应降级 warn。"""
+    _patch_healthy(monkeypatch)
+    monkeypatch.setenv("BP_ETL_SKIP_DATASETS", "hk_stock")
+    stale_day = date(2026, 11, 20)
+    monkeypatch.setattr(
+        ada, "load_dataset_state",
+        lambda conn, ds, adj: stale_day if ds in ("etf", "hk_stock") else D,
+    )
+    monkeypatch.setattr(
+        ada, "load_raw_max",
+        lambda conn, ds, adj: stale_day if ds in ("etf", "hk_stock") else D,
+    )
+    monkeypatch.setattr(
+        ada, "load_master_count",
+        lambda conn, ds: 0 if ds == "etf" else 5000,
+    )
+    report = ada.audit(object(), reference=D)
+    assert report["summary"]["error"] == 0
+    by_key = {(c["dataset"], c["metric"]): c for c in report["checks"]}
+    assert by_key[("hk_stock", "as_of_lag_trading_days[hfq]")]["detail"]["reason"] == "etl_skipped_dataset"
+    assert by_key[("etf", "as_of_lag_trading_days[hfq]")]["status"] == "warn"
+    assert by_key[("etf", "as_of_lag_trading_days[hfq]")]["detail"]["reason"] == "empty_master"
+    assert by_key[("etf", "as_of_lag_trading_days[hfq]")]["detail"]["as_of"] == "2026-11-20"
