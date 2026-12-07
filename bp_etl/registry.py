@@ -133,7 +133,7 @@ SOURCES: dict[str, SourceSpec] = {
     ),
     "tencent_kline": SourceSpec(
         name="tencent_kline", adapter="tencent.kline_a_etf", channel="direct",
-        adjust_support=("bfq", "hfq"), rate_per_sec=6.0, concurrency=6,
+        adjust_support=("bfq", "hfq"), rate_per_sec=3.0, concurrency=3,
         dataset_kinds=("a_stock", "etf"),
     ),
     "tencent_hk_kline": SourceSpec(

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable, Sequence
 
 from bp_etl.adapters.base import Bar
-from bp_etl.channels import ChannelManager
+from bp_etl.channels import ChannelBanned, ChannelManager
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +57,21 @@ def fetch_parallel(
     *,
     workers: int = 4,
 ) -> list[Bar]:
-    """多线程抓取；每个线程独立会话、共享同源全局限速桶（防限流）。"""
+    """多线程抓取；每个线程独立会话、共享同源全局限速桶与熔断状态（触发熔断后提前中止本批）。"""
     out: list[Bar] = []
+    banned = threading.Event()
 
     def worker(code: str) -> list[Bar]:
+        if banned.is_set():
+            return []
         channel = channels.spawn(source)
         try:
             return fn(channel, code)
+        except ChannelBanned:
+            if not banned.is_set():
+                banned.set()
+                logger.warning("%s 已触发熔断，提前中止本批剩余抓取以避免续期 WAF", source)
+            return []
         except Exception as exc:  # noqa: BLE001 - 单标的失败不影响整体
             logger.debug("%s %s 失败: %s", source, code, type(exc).__name__)
             return []

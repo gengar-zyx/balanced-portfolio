@@ -51,6 +51,15 @@ class ChannelBanned(RuntimeError):
 
 
 @dataclass
+class _CircuitState:
+    """同源共享的熔断状态（跨 get()/spawn() 线程共享，防止单线程重置计数打爆 WAF）。"""
+
+    failures: int = 0
+    banned_until: float = 0.0
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+
+@dataclass
 class SourceMetrics:
     attempts: int = 0
     ok: int = 0
@@ -105,6 +114,7 @@ class Channel:
         transport: Any | None = None,
         bucket: TokenBucket | None = None,
         metrics: SourceMetrics | None = None,
+        circuit: _CircuitState | None = None,
     ) -> None:
         self.source = source
         self.channel_kind = channel_kind
@@ -115,9 +125,7 @@ class Channel:
         self._cooldown = cooldown
         self._clock = clock
         self._sleep = sleep
-        self._lock = threading.Lock()
-        self._failures = 0
-        self._banned_until = 0.0
+        self._circuit = circuit if circuit is not None else _CircuitState()
         self._bucket = bucket or TokenBucket(rate_per_sec, clock=clock, sleep=sleep)
         self._transport = transport if transport is not None else self._build_transport(proxy)
 
@@ -146,26 +154,26 @@ class Channel:
     # -- circuit breaker ----------------------------------------------
     def _check_ban(self) -> None:
         now = self._clock()
-        with self._lock:
-            if now < self._banned_until:
+        with self._circuit.lock:
+            if now < self._circuit.banned_until:
                 self.metrics.record(ok=False, latency_s=0.0, banned=True)
                 raise ChannelBanned(
                     f"source={self.source} channel={self.channel_kind} "
-                    f"熔断中（{self._banned_until - now:.0f}s）"
+                    f"熔断中（{self._circuit.banned_until - now:.0f}s）"
                 )
-            if self._banned_until and now >= self._banned_until:
+            if self._circuit.banned_until and now >= self._circuit.banned_until:
                 # 半开：冷却结束后允许探测，失败会再次熔断
-                self._failures = 0
-                self._banned_until = 0.0
+                self._circuit.failures = 0
+                self._circuit.banned_until = 0.0
 
     def _fail(self, latency_s: float, reason: str) -> None:
-        with self._lock:
-            self._failures += 1
-            if self._failures >= self._max_failures:
-                self._banned_until = self._clock() + self._cooldown
+        with self._circuit.lock:
+            self._circuit.failures += 1
+            if self._circuit.failures >= self._max_failures:
+                self._circuit.banned_until = self._clock() + self._cooldown
                 logger.warning(
                     "[%s] %s 连续失败 %d 次，熔断 %.0fs: %s",
-                    self.channel_kind, self.source, self._failures, self._cooldown, reason,
+                    self.channel_kind, self.source, self._circuit.failures, self._cooldown, reason,
                 )
         self.metrics.record(ok=False, latency_s=latency_s)
 
@@ -189,8 +197,8 @@ class Channel:
         if status == 429 or status >= 500:
             self._fail(latency, f"http {status}")
             return response
-        with self._lock:
-            self._failures = 0
+        with self._circuit.lock:
+            self._circuit.failures = 0
         self.metrics.record(ok=True, latency_s=latency)
         return response
 
@@ -216,6 +224,7 @@ class ChannelManager:
         self._channels: dict[str, Channel] = {}
         self._buckets: dict[str, TokenBucket] = {}
         self._metrics: dict[str, SourceMetrics] = {}
+        self._circuits: dict[str, _CircuitState] = {}
         self._channel_kinds: dict[str, str] = {}
         self._proxy_for = {
             "direct": None,
@@ -240,6 +249,7 @@ class ChannelManager:
         proxy, kind = self._proxy(spec.channel)
         bucket = self._buckets.setdefault(spec.name, TokenBucket(spec.rate_per_sec))
         metrics = self._metrics.setdefault(spec.name, SourceMetrics())
+        circuit = self._circuits.setdefault(spec.name, _CircuitState())
         self._channel_kinds[spec.name] = kind
         channel = Channel(
             spec.name,
@@ -248,18 +258,20 @@ class ChannelManager:
             rate_per_sec=spec.rate_per_sec,
             bucket=bucket,
             metrics=metrics,
+            circuit=circuit,
         )
         self._channels[source] = channel
         return channel
 
     def spawn(self, source: str) -> Channel:
-        """为多线程抓取创建独立会话（共享同源全局限速桶与指标计数）。"""
+        """为多线程抓取创建独立会话（共享同源全局限速桶、指标与熔断状态）。"""
         spec = self._sources.get(source)
         if spec is None:
             raise KeyError(f"未注册源: {source}")
         proxy, kind = self._proxy(spec.channel)
         bucket = self._buckets.setdefault(spec.name, TokenBucket(spec.rate_per_sec))
         metrics = self._metrics.setdefault(spec.name, SourceMetrics())
+        circuit = self._circuits.setdefault(spec.name, _CircuitState())
         self._channel_kinds[spec.name] = kind
         return Channel(
             spec.name,
@@ -269,6 +281,7 @@ class ChannelManager:
             bucket=bucket,
             transport=None,
             metrics=metrics,
+            circuit=circuit,
         )
 
     def snapshot(self) -> dict[str, dict[str, Any]]:

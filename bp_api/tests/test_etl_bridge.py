@@ -148,3 +148,15 @@ def test_etf_fallback_prefers_highest_priority_coherent_source() -> None:
     assert src_name == "tencent_etf_kline"
     assert ratio == pytest.approx(5.0)
     assert len(scaled) == 1 and scaled[0][4] == pytest.approx(10.10)
+
+
+def test_list_targets_includes_fallback_only_legacy_index_configs(monkeypatch) -> None:
+    """配置为 cn_index_em 但原始行情仅落在免费源的指数也必须进入清洗目标。"""
+    monkeypatch.setenv("BP_ETL_L3", "off")
+    conn = FakeConn([[("930050", "cn_index_em", "bfq")]])
+    targets = cleaning._list_targets(conn, ["930050"])
+    assert targets == [("930050", "cn_index_em", "bfq")]
+    sql, params = conn.queries[0]
+    assert "UNION" in sql and "EXISTS" in sql
+    assert "cn_index_em" in params[0]
+    assert params[1] == ["930050"]

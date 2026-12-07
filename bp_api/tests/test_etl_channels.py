@@ -144,3 +144,25 @@ def test_channel_manager_spawn_shares_metrics_and_diff_snapshots_isolates_wave()
     d2 = diff_snapshots(after_wave1, manager.snapshot())
     assert set(d2) == {"em_rankhandler"}
     assert d2["em_rankhandler"]["attempts"] == 1
+
+
+def test_channel_manager_spawn_shares_circuit_breaker_and_short_circuits_parallel() -> None:
+    """回归：spawn() 多线程必须共享同源熔断器，连续 3 次 501 后立即熔断并中止 fetch_parallel。"""
+    from bp_etl.datasets._common import fetch_parallel
+
+    manager = ChannelManager(_config())
+    seen: list[str] = []
+
+    def failing_fetch(ch: Channel, code: str) -> list:
+        seen.append(code)
+        ch._transport = FakeTransport([FakeResponse(status_code=501, text="WAF")])
+        ch.get("https://ifzq.gtimg.cn/appstock/app/fqkline/get")
+        return []
+
+    codes = [f"5100{i:02d}" for i in range(20)]
+    fetch_parallel(codes, manager, "tencent_kline", failing_fetch, workers=1)
+    # 前 3 次 501 触发共享熔断，第 4 次抛 ChannelBanned 提前中止，不再打满剩余 16 次
+    assert len(seen) == 4
+    snap = manager.snapshot()["tencent_kline"]
+    assert snap["failed"] == 3
+    assert snap["banned_count"] == 1

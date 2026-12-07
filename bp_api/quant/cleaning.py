@@ -489,16 +489,32 @@ def _list_targets(
     if symbols:
         etl_sql += " AND c.symbol = ANY(%s)"
         params.append(symbols)
+    fallback_index_sources = sorted(
+        src for src in _LEGACY_RAW_TABLE if not src.startswith("etf_")
+    )
     legacy_sql = """
-        SELECT DISTINCT q.symbol, q.source, COALESCE(c.adjust, 'bfq') AS adjust
-        FROM bp_index_quote_daily q
-        LEFT JOIN bp_index_config c
-               ON c.symbol = q.symbol AND c.source = q.source AND c.is_deleted = 0
-        WHERE q.adjust = COALESCE(c.adjust, 'bfq')
+        SELECT DISTINCT t.symbol, t.source, t.adjust FROM (
+            SELECT q.symbol, q.source, COALESCE(c.adjust, 'bfq') AS adjust
+            FROM bp_index_quote_daily q
+            LEFT JOIN bp_index_config c
+                   ON c.symbol = q.symbol AND c.source = q.source AND c.is_deleted = 0
+            WHERE q.adjust = COALESCE(c.adjust, 'bfq')
+            UNION
+            SELECT c.symbol, c.source, COALESCE(c.adjust, 'bfq') AS adjust
+            FROM bp_index_config c
+            WHERE c.is_deleted = 0
+              AND c.managed_by IS NULL
+              AND c.source = ANY(%s)
+              AND EXISTS (
+                  SELECT 1 FROM bp_index_quote_daily q
+                   WHERE q.symbol = c.symbol
+                     AND q.adjust = COALESCE(c.adjust, 'bfq')
+              )
+        ) t
     """
-    legacy_params: list = []
+    legacy_params: list = [fallback_index_sources]
     if symbols:
-        legacy_sql += " AND q.symbol = ANY(%s)"
+        legacy_sql += " WHERE t.symbol = ANY(%s)"
         legacy_params.append(symbols)
     with conn.cursor() as cur:
         if l3_enabled:

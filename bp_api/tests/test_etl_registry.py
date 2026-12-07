@@ -63,6 +63,9 @@ def test_registry_rejects_unknown_source() -> None:
 
 
 def test_config_defaults_are_conservative(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bp_etl.config as etl_cfg
+
+    monkeypatch.setattr(etl_cfg, "_apply_bp_etl_overrides", lambda: None)
     for key in (
         "BP_ETL_MODE", "BP_ETL_WORKERS", "BP_ETL_RELAY_SG",
         "BP_ETL_RELAY2", "BP_ETL_REBUILD_START", "BP_ETL_REBUILD_END",
@@ -77,6 +80,9 @@ def test_config_defaults_are_conservative(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_config_mode_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bp_etl.config as etl_cfg
+
+    monkeypatch.setattr(etl_cfg, "_apply_bp_etl_overrides", lambda: None)
     monkeypatch.setenv("BP_ETL_MODE", "bogus")
     assert load_etl_config().mode == "off"
     monkeypatch.setenv("BP_ETL_MODE", "shadow")
