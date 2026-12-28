@@ -33,7 +33,8 @@ def test_thresholds_match_registry() -> None:
     from bp_etl.registry import REGISTRY
 
     assert ada.COVERAGE_THRESHOLDS["a_stock"] == REGISTRY["a_stock"].coverage_min == 0.995
-    assert ada.COVERAGE_THRESHOLDS["hk_stock"] == REGISTRY["hk_stock"].coverage_min == 0.97
+    # 港股停牌常见：按活跃子集 0.96（2026-12-04 实测 98/2688 只停牌）
+    assert ada.COVERAGE_THRESHOLDS["hk_stock"] == REGISTRY["hk_stock"].coverage_min == 0.96
     assert ada.COVERAGE_THRESHOLDS["etf"] == REGISTRY["etf"].coverage_min == 0.96
     assert ada.COVERAGE_THRESHOLDS["fund_nav"] == REGISTRY["fund_nav"].coverage_min == 0.90
     assert ada.COVERAGE_THRESHOLDS["index_quotes"] == 0.99
@@ -479,3 +480,12 @@ def test_audit_downgrades_skipped_and_stale_empty_master_datasets(
     assert by_key[("etf", "as_of_lag_trading_days[hfq]")]["status"] == "warn"
     assert by_key[("etf", "as_of_lag_trading_days[hfq]")]["detail"]["reason"] == "empty_master"
     assert by_key[("etf", "as_of_lag_trading_days[hfq]")]["detail"]["as_of"] == "2026-11-20"
+def test_expected_hk_trade_date_skips_hk_holiday() -> None:
+    """港股交易日独立于 A 股日历：圣诞 12-25 回退 12-24；10-02 A 股休市但港股开市。"""
+    assert ada.expected_hk_trade_date(object(), date(2026, 12, 25)) == date(2026, 12, 24)
+    assert ada.expected_hk_trade_date(object(), date(2026, 12, 27)) == date(2026, 12, 24)
+    assert ada.expected_hk_trade_date(object(), date(2026, 12, 28)) == date(2026, 12, 28)
+    assert ada.expected_hk_trade_date(object(), date(2026, 10, 2)) == date(2026, 10, 2)
+    assert ada.expected_hk_trade_date(object(), date(2026, 10, 1)) == date(2026, 9, 30)
+    # 12-24 → 12-28 之间港股仅 1 个交易日（12-25 休市、周末不计）
+    assert ada._lag_hk_trading_days(date(2026, 12, 24), date(2026, 12, 28)) == 1

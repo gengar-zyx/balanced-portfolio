@@ -59,6 +59,7 @@ def _qt_line(code: str = "600036", stamp: str = "20261123161442") -> str:
 
 
 def test_split_market() -> None:
+    assert split_market("920001") == ("bj920001", "A")
     assert split_market("600036") == ("sh600036", "A")
     assert split_market("000001") == ("sz000001", "A")
     assert split_market("00700") == ("hk00700", "HK")
@@ -120,12 +121,25 @@ def test_parse_kline_rows() -> None:
     assert len(bfq) == 1 and len(hfq) == 1
     assert bfq[0].close == pytest.approx(43.26)
     assert hfq[0].close == pytest.approx(229.588)
-    assert hfq[0].volume == 1262451
+    assert hfq[0].volume == 126245100
 
 
-def test_parse_kline_rejects_qfq() -> None:
-    with pytest.raises(ValueError, match="qfq 已停用"):
-        parse_kline_rows({"data": {}}, "sh600036", "qfq", source="tencent_kline")
+def test_parse_kline_hfq_uses_matching_market_and_adjust_only() -> None:
+    day = ["2026-11-23", "1", "2", "3", "1", "10"]
+    payload = {"data": {"bj920001": {"hfqday": [day]}, "sz920001": {"day": [day]}}}
+    bars = parse_kline_rows(payload, "920001", "hfq", source="tencent_kline")
+    assert [(b.close, b.adjust) for b in bars] == [(2, "hfq")]
+    assert parse_kline_rows(payload, "920001", "bfq", source="tencent_kline") == []
+
+
+def test_kline_filters_outside_requested_window() -> None:
+    payload = {"data": {"sh600036": {"day": [
+        ["2026-11-23", "1", "2", "3", "1", "10"],
+        ["2026-11-24", "1", "99", "99", "1", "10"],
+    ]}}}
+    channel = FakeChannel([FakeResponse(payload=payload)])
+    day = date(2026, 11, 23)
+    assert [b.close for b in fetch_kline(channel, "600036", "bfq", day, day)] == [2]
 
 
 def test_fetch_kline_hk_hfq_uses_hkfqkline() -> None:
@@ -136,13 +150,15 @@ def test_fetch_kline_hk_hfq_uses_hkfqkline() -> None:
     assert bars[0].symbol == "00700" and bars[0].close == pytest.approx(344.0)
 
 
-def test_fetch_kline_falls_back_to_proxy_host_on_waf() -> None:
+def test_fetch_kline_prefers_web_host_then_falls_back_on_waf() -> None:
     payload = {"data": {"sh600036": {"hfqday": [["2026-11-23", "1", "2", "3", "1", "10"]]}}}
     channel = FakeChannel([
         FakeResponse(content=b"<html>501 WAF</html>", headers={"content-type": "text/html"}),
         FakeResponse(payload=payload),
     ])
     bars = fetch_kline(channel, "600036", "hfq", date(2026, 11, 18), date(2026, 11, 23))
+    # 主源必须是 web.ifzq（ifzq/proxy 自 2026-12-05 起被 WAF 501）
+    assert "web.ifzq.gtimg.cn" in channel.calls[0]
     assert len(channel.calls) == 2
-    assert "proxy.finance.qq.com" in channel.calls[1]
+    assert "ifzq.gtimg.cn" in channel.calls[1]
     assert bars[0].adjust == "hfq"

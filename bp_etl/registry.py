@@ -1,7 +1,7 @@
 """数据集/源/通道注册表。
 
 约束（设计 §3/§6）：
-- 只允许 bfq/hfq 两种 K 线口径；qfq 禁止出现（76 号迁移已停用）。
+- A 股、场内基金、港股与旧链均只使用 bfq/hfq 两种复权口径。
 - 每个 (dataset, adjust) 必须声明唯一锚定源（anchor），回退链只能用于补缺/校验。
 - 每个源必须声明出口通道与限速画像；EM push2his 只允许 relay 通道。
 """
@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from datetime import time, timedelta
 from typing import Mapping
 
-CHANNELS = ("direct", "relay_sg", "relay_prologue")
+from bp_etl.adapters.base import ALLOWED_ADJUST
+
+CHANNELS = ("direct", "relay_sg", "relay_prologue", "local")
 VALUE_KINDS = ("bar", "nav")
-ALLOWED_ADJUST = ("bfq", "hfq")
 CLOSE_CONFIRM_KINDS = ("A", "HK", "FUND")
 COVERAGE_KINDS = ("stock", "etf", "fund", "index")
 
@@ -84,8 +85,6 @@ def validate_registry(
         if spec.value_kind == "bar":
             if not spec.adjust_modes:
                 errors.append(f"{where}: bar 数据集必须声明 adjust_modes")
-            if "qfq" in spec.adjust_modes:
-                errors.append(f"{where}: qfq 已停用，不得出现在 adjust_modes")
             bad = [a for a in spec.adjust_modes if a not in ALLOWED_ADJUST]
             if bad:
                 errors.append(f"{where}: 非法 adjust {bad}")
@@ -133,7 +132,7 @@ SOURCES: dict[str, SourceSpec] = {
     ),
     "tencent_kline": SourceSpec(
         name="tencent_kline", adapter="tencent.kline_a_etf", channel="direct",
-        adjust_support=("bfq", "hfq"), rate_per_sec=3.0, concurrency=3,
+        adjust_support=ALLOWED_ADJUST, rate_per_sec=3.0, concurrency=3,
         dataset_kinds=("a_stock", "etf"),
     ),
     "tencent_hk_kline": SourceSpec(
@@ -159,7 +158,7 @@ SOURCES: dict[str, SourceSpec] = {
     ),
     "em_kline": SourceSpec(
         name="em_kline", adapter="eastmoney.kline", channel="relay_sg",
-        adjust_support=("bfq", "hfq"), rate_per_sec=2.5, concurrency=4,
+        adjust_support=ALLOWED_ADJUST, rate_per_sec=2.5, concurrency=4,
         dataset_kinds=("a_stock", "hk_stock", "etf"),
     ),
     "em_rankhandler": SourceSpec(
@@ -188,7 +187,7 @@ REGISTRY: dict[str, DatasetSpec] = {
         name="a_stock", table="bp_stock_quote_daily", key_column="symbol",
         value_kind="bar", adjust_modes=("bfq", "hfq"),
         anchor={"bfq": "tencent_qt", "hfq": "sina_kline"},
-        fallback={"bfq": ("sina_kline",), "hfq": ("tencent_kline", "em_kline")},
+        fallback={"bfq": ("tencent_kline", "em_kline"), "hfq": ("tencent_kline",)},
         universe="a_stock_master", coverage_kind="stock", close_confirm="A",
         schedule_start={"bfq": time(15, 15), "hfq": time(15, 20)},
         target_time={"bfq": time(15, 30), "hfq": time(16, 30)},
@@ -202,14 +201,16 @@ REGISTRY: dict[str, DatasetSpec] = {
         universe="hk_stock_master", coverage_kind="stock", close_confirm="HK",
         schedule_start={"bfq": time(16, 15), "hfq": time(16, 15)},
         target_time={"bfq": time(16, 30), "hfq": time(17, 30)},
-        # 港股可交易子集约占主数据 97%（长期停牌/退市代码无行情）；无限追赶继续补缺
-        escalate_after=timedelta(hours=2), coverage_min=0.97, max_workers=6,
+        # 港股停牌/半日市常见：按上一交易日活跃子集计，0.96 容忍约 4% 当日停牌
+        # （实测 2026-12-04 有 98/2688 只停牌，覆盖率 0.9636）。低于 0.96 说明
+        # 是批量抓取失败而非停牌，仍会触发无限追赶。
+        escalate_after=timedelta(hours=2), coverage_min=0.96, max_workers=6,
     ),
     "etf": DatasetSpec(
         name="etf", table="bp_etf_quote_daily", key_column="etf_code",
         value_kind="bar", adjust_modes=("bfq", "hfq"),
         anchor={"bfq": "tencent_qt", "hfq": "tencent_kline"},
-        fallback={"bfq": ("sina_etf_kline",), "hfq": ("em_kline",)},
+        fallback={"bfq": ("tencent_kline", "em_kline"), "hfq": ("sina_etf_kline", "em_kline")},
         universe="etf_master", coverage_kind="etf", close_confirm="A",
         schedule_start={"bfq": time(15, 15), "hfq": time(15, 20)},
         target_time={"bfq": time(15, 30), "hfq": time(16, 30)},

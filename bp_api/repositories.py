@@ -15,15 +15,17 @@ from decimal import Decimal, ROUND_HALF_UP
 from types import SimpleNamespace
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 import psycopg
 from psycopg.types.json import Json
 
 from .quant.attribution import compute_attribution
-from .quant.backtest import BacktestResult, run_backtest
-from .quant.coverage import compute_coverage
+from .quant.backtest import BacktestResult, BenchmarkPortfolio, benchmark_path, run_backtest
+from .quant.coverage import compute_coverage, valid_prices
 from .quant.metrics import compute_metrics
 from .quant.optimizer import build_quadrant_assets
+from .quant.stress import compute_stress_windows
 from .schemas import CreatePortfolioIn, UpdatePortfolioIn
 from .settings import ApiSettings
 from . import cache, notifications, tasking
@@ -31,6 +33,32 @@ from . import cache, notifications, tasking
 logger = logging.getLogger(__name__)
 
 STALE_TOLERANCE_DAYS = 10  # 某资产相对最新滞后超过该交易日数 → 视为停更并报错
+DEFAULT_RISK_FREE_RATE = 0.015
+
+
+def get_default_risk_free_rate(conn: Optional[psycopg.Connection] = None) -> float:
+    """从 bp_admin_settings['default_risk_free_rate'] 读取全站默认无风险利率；缺失时回退 0.015。"""
+    if conn is None:
+        return DEFAULT_RISK_FREE_RATE
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT value FROM bp_admin_settings WHERE key = 'default_risk_free_rate' LIMIT 1"
+            )
+            row = cur.fetchone()
+    except Exception:  # noqa: BLE001 - 测试桩或未迁移库无此表时安全回退
+        return DEFAULT_RISK_FREE_RATE
+    if not row or row[0] is None:
+        return DEFAULT_RISK_FREE_RATE
+    raw = row[0]
+    val = raw.get("rate") if isinstance(raw, dict) else raw
+    try:
+        rf = float(val)
+    except (TypeError, ValueError):
+        return DEFAULT_RISK_FREE_RATE
+    if not math.isfinite(rf) or rf < 0.0 or rf > 0.2:
+        return DEFAULT_RISK_FREE_RATE
+    return rf
 
 
 def _json_safe(obj):
@@ -88,6 +116,31 @@ def _step_label(method: str, idx: int) -> str:
     return f"步骤 {idx + 2}/6：回测 {METHOD_LABELS_CN.get(method, method)}"
 
 
+def _backtest_metrics(result: BacktestResult, risk_free: float, trading_days: int) -> dict:
+    """单进程和多进程用同一建仓前净值核算策略、买入持有及对照。"""
+    bench = result.nav["benchmark_nav"]
+    portfolio = compute_metrics(result.nav["nav"], bench, risk_free, trading_days, initial_nav=1.0)
+    portfolio["buy_hold_metrics"] = compute_metrics(
+        result.buy_hold_nav, None, risk_free, trading_days, initial_nav=1.0,
+    )
+    daily_weights = getattr(result, "daily_weights", None)
+    daily_returns = getattr(result, "daily_returns", None)
+    daily_costs = getattr(result, "daily_costs", None)
+    if (
+        daily_weights is not None and not daily_weights.empty
+        and daily_returns is not None and not daily_returns.empty
+    ):
+        portfolio["stress_windows"] = compute_stress_windows(
+            daily_weights, daily_returns, result.nav["nav"], daily_costs,
+        )
+    else:
+        portfolio["stress_windows"] = None
+    return {
+        "portfolio": portfolio,
+        "benchmark": compute_metrics(bench, None, risk_free, trading_days, initial_nav=1.0),
+    }
+
+
 def _compute_method_job(args) -> tuple[str, tuple[BacktestResult, dict], float]:
     (
         method,
@@ -124,17 +177,12 @@ def _compute_method_job(args) -> tuple[str, tuple[BacktestResult, dict], float]:
         trading_days=trading_days,
         user_start=start_date,
     )
-    nav_series = result.nav["nav"]
-    bench_series = result.nav["benchmark_nav"]
-    metrics = {
-        "portfolio": compute_metrics(nav_series, bench_series, risk_free_rate, trading_days),
-        "benchmark": compute_metrics(bench_series, None, risk_free_rate, trading_days),
-    }
+    metrics = _backtest_metrics(result, risk_free_rate, trading_days)
     return method, (result, metrics), time.perf_counter() - t0
 
 # 候选基准注册表: legs = [(权重, symbol, source), ...]; 多腿为按日再平衡的组合基准
 # kind: price_return(价格指数,不含派息) / total_return(总收益,含派息/票息再投资) / mixed(混合口径)
-# 个股资产源：默认抓 bfq/qfq/hfq 三口径，回测主口径用 hfq。
+# 个股资产源：默认抓 bfq/hfq 两口径，回测主口径用 hfq。
 STOCK_SOURCES = frozenset({"stock_sina", "stock_tx"})
 
 
@@ -185,6 +233,14 @@ def _r4(x):
     return float(d)
 
 
+def _r6(x):
+    """费率字段按 DB numeric(6 位小数)口径归一，避免 0.00015 被误舍入为 0.0002。"""
+    if x is None:
+        return None
+    d = Decimal(str(float(x))).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    return float(d)
+
+
 def canonical_params(pdef) -> dict:
     """规范化回测参数快照, 用于对比 last_run_params 判定 stale。"""
     return {
@@ -196,9 +252,9 @@ def canonical_params(pdef) -> dict:
         "max_weight": _r4(pdef.max_weight),
         "rebalance_band": _r4(pdef.rebalance_band),
         "risk_free_rate": _r4(pdef.risk_free_rate),
-        "fee_rate": _r4(pdef.fee_rate),
-        "slippage_rate": _r4(pdef.slippage_rate),
-        "stamp_duty_rate": _r4(pdef.stamp_duty_rate),
+        "fee_rate": _r6(pdef.fee_rate),
+        "slippage_rate": _r6(pdef.slippage_rate),
+        "stamp_duty_rate": _r6(pdef.stamp_duty_rate),
         "assets": sorted([a["symbol"], a["source"], a["quadrant"]] for a in pdef.assets),
     }
 
@@ -472,18 +528,24 @@ def _ensure_etl_clean(conn: psycopg.Connection, symbol: str, source: str) -> Non
 
 
 def load_price_panel(
-    conn: psycopg.Connection, pairs: list[tuple[str, str]]
+    conn: psycopg.Connection,
+    pairs: list[tuple[str, str]],
+    *,
+    allow_clean: bool = True,
 ) -> pd.DataFrame:
     """构建宽表价格面板(列=symbol@source), 截断到"全体成分最近完整日"。
 
     取各成分 last_valid_index 的最小值作为面板末端 → 不存在尾部缺口,
     nav 物理上止于"所有成分都有数据的那一天"。某成分滞后则整组回退到该成分的最近完整日
     (T-N 回退); 不再用脏数据(fillna 0)延伸, 也不因滞后直接 raise。
+
+    ``allow_clean=False`` 时不执行 ETL 资产按需清洗（``_ensure_etl_clean`` 会写
+    bp_quote_clean 并 commit），供只读/审计/干跑路径使用。
     """
     adjusts = _primary_adjusts(conn, pairs)
     series = {}
     for symbol, source in pairs:
-        if source in _ETL_CLEAN_SOURCES:
+        if allow_clean and source in _ETL_CLEAN_SOURCES:
             try:
                 _ensure_etl_clean(conn, symbol, source)
             except Exception:  # noqa: BLE001 - 清洗失败按原有「无数据」错误处理
@@ -564,7 +626,9 @@ def _read_def(conn: psycopg.Connection, pid: int) -> PortfolioDef:
         max_weight=float(r[8]) if r[8] is not None else None,
         rebalance_band=float(r[9]), is_demo=r[10],
         owner_user_id=r[11],
-        risk_free_rate=float(r[12] or 0),
+        risk_free_rate=(
+            float(r[12]) if r[12] is not None else get_default_risk_free_rate(conn)
+        ),
         fee_rate=float(r[13] or 0),
         slippage_rate=float(r[14] or 0),
         stamp_duty_rate=float(r[15] or 0),
@@ -602,6 +666,11 @@ def count_unique_assets(assets: list) -> int:
 
 def create_portfolio(conn: psycopg.Connection, data: CreatePortfolioIn, owner_user_id: Optional[int] = None) -> int:
     bkey = _resolve_benchmark_key(data.benchmark_key)
+    rf = (
+        data.risk_free_rate
+        if data.risk_free_rate is not None
+        else get_default_risk_free_rate(conn)
+    )
     with conn.cursor() as cur:
         cur.execute(
             """INSERT INTO bp_portfolio
@@ -611,7 +680,7 @@ def create_portfolio(conn: psycopg.Connection, data: CreatePortfolioIn, owner_us
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'running')
                RETURNING portfolio_id""",
             (data.name, data.description, data.method, data.ratio, data.lookback_days, data.start_date,
-             bkey, data.max_weight, data.rebalance_band, data.risk_free_rate or 0.0,
+             bkey, data.max_weight, data.rebalance_band, rf,
              data.fee_rate, data.slippage_rate, data.stamp_duty_rate, owner_user_id, owner_user_id, owner_user_id),
         )
         pid = cur.fetchone()[0]
@@ -623,6 +692,11 @@ def update_portfolio(
     conn: psycopg.Connection, pid: int, data: UpdatePortfolioIn, updater_user_id: Optional[int] = None
 ) -> None:
     bkey = _resolve_benchmark_key(data.benchmark_key)
+    rf = (
+        data.risk_free_rate
+        if data.risk_free_rate is not None
+        else get_default_risk_free_rate(conn)
+    )
     with conn.cursor() as cur:
         cur.execute(
             """UPDATE bp_portfolio SET
@@ -634,7 +708,7 @@ def update_portfolio(
                WHERE portfolio_id=%s""",
             (data.name, data.description, data.method, data.ratio, data.lookback_days, data.start_date,
              bkey, data.max_weight, data.rebalance_band,
-             data.risk_free_rate or 0.0, data.fee_rate, data.slippage_rate, data.stamp_duty_rate,
+             rf, data.fee_rate, data.slippage_rate, data.stamp_duty_rate,
              updater_user_id, pid),
         )
         if cur.rowcount == 0:
@@ -659,10 +733,14 @@ def diff_payload(pdef, payload) -> set[str]:
         "benchmark_key": _resolve_benchmark_key(payload.benchmark_key),
         "max_weight": _r4(payload.max_weight),
         "rebalance_band": _r4(payload.rebalance_band),
-        "risk_free_rate": _r4(payload.risk_free_rate),
-        "fee_rate": _r4(payload.fee_rate),
-        "slippage_rate": _r4(payload.slippage_rate),
-        "stamp_duty_rate": _r4(payload.stamp_duty_rate),
+        "risk_free_rate": _r4(
+            payload.risk_free_rate
+            if payload.risk_free_rate is not None
+            else pdef.risk_free_rate
+        ),
+        "fee_rate": _r6(payload.fee_rate),
+        "slippage_rate": _r6(payload.slippage_rate),
+        "stamp_duty_rate": _r6(payload.stamp_duty_rate),
         "assets": sorted([a.symbol, a.source, a.quadrant] for a in payload.assets),
     }
     current = canonical_params(pdef)
@@ -679,6 +757,11 @@ def update_portfolio_def_only(
 ) -> None:
     """只更新组合定义与资产, 不改 status、不触发回测。列集与 update_portfolio 对齐
     (updated_by 同 COALESCE 审计口径, user_id 缺省时保留原值)。"""
+    rf = (
+        payload.risk_free_rate
+        if payload.risk_free_rate is not None
+        else get_default_risk_free_rate(conn)
+    )
     with conn.cursor() as cur:
         cur.execute(
             """UPDATE bp_portfolio
@@ -690,7 +773,7 @@ def update_portfolio_def_only(
             (payload.name, payload.description, payload.method, payload.ratio,
              payload.lookback_days, payload.start_date,
              _resolve_benchmark_key(payload.benchmark_key),
-             payload.max_weight, payload.rebalance_band, payload.risk_free_rate,
+             payload.max_weight, payload.rebalance_band, rf,
              payload.fee_rate, payload.slippage_rate, payload.stamp_duty_rate,
              updater_user_id, pid),
         )
@@ -881,10 +964,20 @@ def reorder_portfolios(
 # 回测编排
 # ---------------------------------------------------------------------
 def run_and_save(
-    conn: psycopg.Connection, pid: int, settings: ApiSettings, task_id: Optional[str] = None
+    conn: psycopg.Connection,
+    pid: int,
+    settings: ApiSettings,
+    task_id: Optional[str] = None,
+    default_risk_free: Optional[float] = None,
 ) -> int | None:
     """对已存在的组合执行回测并落库; 预计算全部 4 种方法; 失败则置 status=error。"""
     pdef = _read_def(conn, pid)
+    if pdef.risk_free_rate is None:
+        pdef.risk_free_rate = (
+            default_risk_free
+            if default_risk_free is not None
+            else get_default_risk_free_rate(conn)
+        )
     try:
         task_total = TASK_TOTAL_STEPS
         tasking.update_progress(conn, task_id, 1, task_total, "步骤 1/6：加载行情数据与组合参数")
@@ -904,10 +997,12 @@ def run_and_save(
         coverage = _compute_coverage(pdef, prices, settings, eff)
         # 预计算候选基准净值(method 无关, 用默认方法的 nav 日期)
         dates = list(computed[default_method][0].nav.index)
-        bench_navs = _compute_benchmark_navs(conn, dates)
+        bench_navs = _compute_benchmark_navs(
+            conn, dates, pdef.fee_rate + pdef.slippage_rate, pdef.stamp_duty_rate,
+        )
 
         # 绩效归因复用资料: 资产日收益 + 名称/象限映射
-        asset_returns = prices.pct_change()
+        asset_returns = valid_prices(prices).ffill().pct_change(fill_method=None)
         name_map = {asset_key(a["symbol"], a["source"]): (a["display_name"] or a["symbol"]) for a in pdef.assets}
         quad_map = _asset_quadrants(pdef.assets)
 
@@ -1100,13 +1195,8 @@ def _compute(
     bench_adjusts = _primary_adjusts(
         conn, [(sym, src) for _w, sym, src in bench_legs]
     )
-    bench = _compose_benchmark_series(
-        bench_legs,
-        lambda sym, src: _load_series(
-            conn, sym, src, bench_adjusts.get((sym, src), "bfq")
-        ),
-    )
-    if bench.empty:
+    bench = _load_benchmark_legs(conn, bench_legs, bench_adjusts)
+    if bench is None:
         raise ValueError(f"配置基准 {BENCHMARKS[bkey]['name']} 无清洗数据")
 
     method_base = {m: i * 100 + 1 for i, m in enumerate(BACKTEST_METHODS)}
@@ -1134,12 +1224,7 @@ def _compute(
             trading_days=settings.trading_days, user_start=pdef.start_date,
             progress_cb=cb,
         )
-        nav_series = result.nav["nav"]
-        bench_series = result.nav["benchmark_nav"]
-        metrics = {
-            "portfolio": compute_metrics(nav_series, bench_series, pdef.risk_free_rate, settings.trading_days),
-            "benchmark": compute_metrics(bench_series, None, pdef.risk_free_rate, settings.trading_days),
-        }
+        metrics = _backtest_metrics(result, pdef.risk_free_rate, settings.trading_days)
         elapsed = time.perf_counter() - t0
         if progress_cb:
             progress_cb(method_base[method] + 99, 402, f"{step} 完成，用时 {elapsed:.1f}s")
@@ -1194,29 +1279,35 @@ def _compute(
     return out, prices
 
 
-def _compute_benchmark_navs(conn: psycopg.Connection, dates: list) -> dict[str, pd.DataFrame]:
-    """在给定交易日序列上计算每个候选基准的单位净值(起点=1.0)。"""
-    idx = pd.Index(dates)
+def _load_benchmark_legs(conn, legs: list, adjusts: dict) -> Optional[BenchmarkPortfolio]:
+    series = []
+    for _, sym, src in legs:
+        prices = _load_series(conn, sym, src, adjusts.get((sym, src), "bfq"))
+        if prices.empty:
+            return None
+        series.append(prices)
+    return BenchmarkPortfolio(
+        pd.concat(series, axis=1, ignore_index=True),
+        np.asarray([weight for weight, _, _ in legs], dtype=float),
+    )
+
+
+def _compute_benchmark_navs(
+    conn: psycopg.Connection, dates: list, buy_rate: float = 0.0, stamp_rate: float = 0.0,
+) -> dict[str, pd.DataFrame]:
+    """按各腿真实交易日和组合费率计算，不向首个可交易日之前倒填。"""
     out: dict[str, pd.DataFrame] = {}
     bench_adjusts = _primary_adjusts(
         conn,
         [(sym, src) for spec in BENCHMARKS.values() for _w, sym, src in spec["legs"]],
     )
     for key, spec in BENCHMARKS.items():
-        total_ret = pd.Series(0.0, index=idx)
-        ok = True
-        for w, sym, src in spec["legs"]:
-            s = _load_series(conn, sym, src, bench_adjusts.get((sym, src), "bfq"))
-            if s.empty:
-                ok = False
-                break
-            close = s.reindex(idx).ffill().bfill()
-            total_ret = total_ret.add(close.pct_change().fillna(0.0) * w, fill_value=0.0)
-        if not ok:
+        benchmark = _load_benchmark_legs(conn, spec["legs"], bench_adjusts)
+        if benchmark is None:
             continue
-        total_ret.iloc[0] = 0.0
-        nav = (1.0 + total_ret).cumprod()
-        out[key] = pd.DataFrame({"nav": nav, "ret": total_ret})
+        series = benchmark_path(benchmark, dates, buy_rate, stamp_rate)
+        if not series.empty:
+            out[key] = series
     return out
 
 
@@ -1381,15 +1472,21 @@ def _build_actual_holdings(
         if sym and src:
             pairs.append((k, sym, src))
 
+    adjusts = _primary_adjusts(conn, [(p[1], p[2]) for p in pairs])
+    adjust_list = [adjusts.get((p[1], p[2]), "bfq") for p in pairs]
     with conn.cursor() as cur:
         cur.execute(
             """SELECT symbol, source, ret FROM bp_quote_clean
                WHERE trade_date > %s AND trade_date <= %s
-                 AND (symbol, source) IN (
-                    SELECT * FROM unnest(%s::text[], %s::text[])
+                 AND fill_flag IS DISTINCT FROM 'interp'
+                 AND (symbol, source, adjust) IN (
+                    SELECT * FROM unnest(%s::text[], %s::text[], %s::text[])
                  )
                ORDER BY trade_date""",
-            (from_date, as_of_date, [p[1] for p in pairs], [p[2] for p in pairs]),
+            (
+                from_date, as_of_date,
+                [p[1] for p in pairs], [p[2] for p in pairs], adjust_list,
+            ),
         )
         rows = cur.fetchall()
 
@@ -1625,6 +1722,8 @@ def get_result(
             (pid, sel),
         )
         metrics = {row[0]: row[1] for row in cur.fetchall()}
+        if isinstance(metrics.get("portfolio"), dict):
+            metrics["portfolio"].setdefault("stress_windows", None)
 
         cur.execute(
             "SELECT method, metrics FROM bp_backtest_metric "
@@ -1678,15 +1777,14 @@ def get_result(
     if nav:
         pser = pd.Series({r["trade_date"]: r["nav"] for r in nav}).sort_index()
         if "portfolio" in metrics:
-            metrics["portfolio"]["max_drawdown_recovery_days"] = _mdd_days(pser)
+            metrics["portfolio"]["max_drawdown_recovery_days"] = _mdd_days(pser, initial_nav=1.0)
     if bench_map:
         bser = pd.Series({d: v[0] for d, v in bench_map.items()}).sort_index()
         # 即时重算 benchmark 指标
-        metrics["benchmark"] = _cm(bser, None, pdef.risk_free_rate)
-        metrics["benchmark"]["max_drawdown_recovery_days"] = _mdd_days(bser)
+        metrics["benchmark"] = _cm(bser, None, pdef.risk_free_rate, initial_nav=1.0)
         # 用选中基准即时重算组合信息比率(跟随 dashboard 基准选择)
         if nav:
-            remetrics = _cm(pser, bser, pdef.risk_free_rate)
+            remetrics = _cm(pser, bser, pdef.risk_free_rate, initial_nav=1.0)
             if "portfolio" in metrics:
                 metrics["portfolio"]["information_ratio"] = remetrics.get("information_ratio")
 
@@ -1908,7 +2006,7 @@ def upsert_asset_config(conn: psycopg.Connection, data) -> None:
     # 显式定型, 规避多态推断。
     import json as _json
     extra_patch = _json.dumps({"adjust": data.adjust}) if data.adjust else "{}"
-    # 股票资产抓 bfq+hfq 两口径（qfq 已停用），回测主口径用后复权(hfq)；其余资产沿用单口径。
+    # 股票资产抓 bfq+hfq 两口径，回测主口径用后复权(hfq)；其余资产沿用单口径。
     if data.source in STOCK_SOURCES:
         primary_adjust = data.adjust or "hfq"
         adjust_modes = ["bfq", "hfq"]

@@ -319,7 +319,8 @@ def _load_raw(
             table, key_column = etl_target
             cur.execute(
                 f"SELECT trade_date, open, high, low, close, volume FROM {table}"
-                f" WHERE {key_column} = %s AND adjust = %s ORDER BY trade_date",
+                f" WHERE {key_column} = %s AND adjust = %s AND close > 0"
+                " ORDER BY trade_date",
                 (symbol, adjust),
             )
             rows = cur.fetchall()
@@ -328,7 +329,7 @@ def _load_raw(
             cur.execute(
                 f"SELECT trade_date, open, high, low, close, volume FROM {table}"
                 f" WHERE {key_column} = %s AND source = %s AND adjust = %s"
-                " ORDER BY trade_date",
+                " AND close > 0 ORDER BY trade_date",
                 (symbol, source, adjust),
             )
             rows = cur.fetchall()
@@ -340,7 +341,7 @@ def _load_raw(
                     "SELECT trade_date, open, high, low, close, volume"
                     " FROM bp_index_quote_daily"
                     " WHERE symbol = %s AND source = %s AND adjust = %s"
-                    " ORDER BY trade_date",
+                    " AND close > 0 ORDER BY trade_date",
                     (symbol, source, adjust),
                 )
                 seen_legacy = {r[0] for r in rows}
@@ -377,7 +378,7 @@ def _load_raw(
                     if local_latest is None:
                         cur.execute(
                             f"SELECT source, trade_date, open, high, low, close, volume FROM {table}"
-                            f" WHERE {key_column} = %s AND adjust = %s"
+                            f" WHERE {key_column} = %s AND adjust = %s AND close > 0"
                             " ORDER BY trade_date",
                             (symbol, adjust),
                         )
@@ -386,7 +387,7 @@ def _load_raw(
                             "SELECT source, trade_date, open, high, low, close, volume"
                             " FROM bp_index_quote_daily"
                             " WHERE symbol = %s AND source <> %s AND adjust = %s"
-                            " ORDER BY trade_date",
+                            " AND close > 0 ORDER BY trade_date",
                             (symbol, source, adjust),
                         )
                         fb_rows.extend(cur.fetchall())
@@ -394,7 +395,7 @@ def _load_raw(
                         lookback_start = local_latest - timedelta(days=_REANCHOR_LOOKBACK_DAYS)
                         cur.execute(
                             f"SELECT source, trade_date, open, high, low, close, volume FROM {table}"
-                            f" WHERE {key_column} = %s AND adjust = %s"
+                            f" WHERE {key_column} = %s AND adjust = %s AND close > 0"
                             " AND trade_date >= %s ORDER BY trade_date",
                             (symbol, adjust, lookback_start),
                         )
@@ -402,7 +403,7 @@ def _load_raw(
                         cur.execute(
                             "SELECT source, trade_date, open, high, low, close, volume"
                             " FROM bp_index_quote_daily"
-                            " WHERE symbol = %s AND source <> %s AND adjust = %s"
+                            " WHERE symbol = %s AND source <> %s AND adjust = %s AND close > 0"
                             " AND trade_date >= %s ORDER BY trade_date",
                             (symbol, source, adjust, lookback_start),
                         )
@@ -428,7 +429,7 @@ def _load_raw(
                     if local_latest is None:
                         cur.execute(
                             f"SELECT trade_date, open, high, low, close, volume FROM {table}"
-                            f" WHERE {key_column} = %s AND adjust = %s"
+                            f" WHERE {key_column} = %s AND adjust = %s AND close > 0"
                             " ORDER BY trade_date",
                             (symbol, adjust),
                         )
@@ -436,7 +437,7 @@ def _load_raw(
                         cur.execute(
                             f"SELECT trade_date, open, high, low, close, volume FROM {table}"
                             f" WHERE {key_column} = %s AND adjust = %s"
-                            " AND trade_date > %s ORDER BY trade_date",
+                            " AND close > 0 AND trade_date > %s ORDER BY trade_date",
                             (symbol, adjust, local_latest),
                         )
                     seen = {r[0] for r in rows}
@@ -455,6 +456,7 @@ def _load_raw(
                 SELECT trade_date, open, high, low, close, volume
                 FROM bp_index_quote_daily
                 WHERE symbol = %s AND source = %s AND adjust = %s
+                  AND close > 0
                 ORDER BY trade_date
                 """,
                 (symbol, source, adjust),
@@ -476,7 +478,7 @@ def _list_targets(
     conn: psycopg.Connection, symbols: Optional[list[str]]
 ) -> list[tuple[str, str]]:
     # 清洗只保留每个资产的**回测主口径**(bp_index_config.adjust)；
-    # 多口径原始数据(股票 bfq/qfq/hfq)只服务展示，不进清洗面板。
+    # 多口径原始数据(股票 bfq/hfq)只服务展示，不进清洗面板。
     # 统一 ETL 资产（managed_by='bp_etl'）走 v3 原始表，但清洗目标同一套。
     targets: list[tuple[str, str, str]] = []
     params: list = []
@@ -638,6 +640,22 @@ def needs_conversion(conn: psycopg.Connection, symbol: str, source: str) -> bool
     return _load_currency(conn, symbol, source) != "CNY"
 
 
+def _clamp_ohlc(
+    close: float, open_: Optional[float], high: Optional[float], low: Optional[float]
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """把 OHLC 夹到与 close 一致（high>=max(open,close)、low<=min(open,close)）。
+
+    原始源偶发只回 close（OHLC 空）或 close 略越界，清洗时 OHLC 缺口线性插值后
+    可能与真实 close 自相矛盾（2026-12-27 审计：000300/000852/000905 等 7 行
+    high<close / low>close）。close 不变（回测只读 close）。
+    """
+    if high is not None:
+        high = max(high, close, open_ if open_ is not None else close)
+    if low is not None:
+        low = min(low, close, open_ if open_ is not None else close)
+    return open_, high, low
+
+
 def clean_one(
     conn: psycopg.Connection,
     symbol: str,
@@ -735,16 +753,21 @@ def clean_one(
             continue
         v = volume.loc[d]
         r = ret.loc[d]
+        cf = float(c)
+        of = None if pd.isna(open_.loc[d]) else float(open_.loc[d])
+        hf = None if pd.isna(high.loc[d]) else float(high.loc[d])
+        lf = None if pd.isna(low.loc[d]) else float(low.loc[d])
+        of, hf, lf = _clamp_ohlc(cf, of, hf, lf)
         payload.append(
             {
                 "trade_date": d,
                 "symbol": symbol,
                 "source": source,
                 "adjust": adjust,
-                "close": float(c),
-                "open": None if pd.isna(open_.loc[d]) else float(open_.loc[d]),
-                "high": None if pd.isna(high.loc[d]) else float(high.loc[d]),
-                "low": None if pd.isna(low.loc[d]) else float(low.loc[d]),
+                "close": cf,
+                "open": of,
+                "high": hf,
+                "low": lf,
                 "volume": None if pd.isna(v) else int(v),
                 "ret": None if pd.isna(r) else float(r),
                 # CNY 资产恒 1; 外币资产记当日折算汇率(无汇率日不产出行);

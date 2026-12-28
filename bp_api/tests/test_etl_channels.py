@@ -147,7 +147,7 @@ def test_channel_manager_spawn_shares_metrics_and_diff_snapshots_isolates_wave()
 
 
 def test_channel_manager_spawn_shares_circuit_breaker_and_short_circuits_parallel() -> None:
-    """回归：spawn() 多线程必须共享同源熔断器，连续 3 次 501 后立即熔断并中止 fetch_parallel。"""
+    """回归：spawn() 多线程必须共享同源熔断器，首次 501 后立即熔断并中止 fetch_parallel。"""
     from bp_etl.datasets._common import fetch_parallel
 
     manager = ChannelManager(_config())
@@ -161,8 +161,56 @@ def test_channel_manager_spawn_shares_circuit_breaker_and_short_circuits_paralle
 
     codes = [f"5100{i:02d}" for i in range(20)]
     fetch_parallel(codes, manager, "tencent_kline", failing_fetch, workers=1)
-    # 前 3 次 501 触发共享熔断，第 4 次抛 ChannelBanned 提前中止，不再打满剩余 16 次
-    assert len(seen) == 4
+    # 合并上游后 5xx 首次即抛 ChannelBanned 并置熔断，提前中止剩余抓取
+    assert seen == ["510000"]
+    with pytest.raises(ChannelBanned):
+        manager.spawn("tencent_kline").get("https://ifzq.gtimg.cn/appstock/app/fqkline/get")
     snap = manager.snapshot()["tencent_kline"]
-    assert snap["failed"] == 3
-    assert snap["banned_count"] == 1
+    assert snap["failed"] == 1
+    assert snap["banned_count"] >= 1
+def test_retry_after_blocks_all_workers_and_records_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = FakeResponse(429)
+    response.headers = {"Retry-After": "600"}
+    transport = FakeTransport([response, FakeResponse()])
+    monkeypatch.setattr(Channel, "_build_transport", lambda *_: transport)
+    manager = ChannelManager(_config())
+    with pytest.raises(ChannelBanned):
+        manager.spawn("em_lsjz").get("https://example.com")
+    with pytest.raises(ChannelBanned):
+        manager.spawn("em_lsjz").get("https://example.com")
+    snapshot = manager.snapshot()["em_lsjz"]
+    assert (snapshot["failed"], snapshot["ok"], snapshot["banned_count"]) == (1, 0, 1)
+
+
+def test_retry_after_holds_for_entire_delay() -> None:
+    fc = FakeClock()
+    response = FakeResponse(503)
+    response.headers = {"Retry-After": "720"}
+    channel = Channel(
+        "em_lsjz", channel_kind="direct", proxy=None, rate_per_sec=10,
+        clock=fc.clock, sleep=fc.sleep, transport=FakeTransport([response, FakeResponse()]),
+    )
+    with pytest.raises(ChannelBanned):
+        channel.get("https://example.com")
+    fc.now += 719.9
+    with pytest.raises(ChannelBanned):
+        channel.get("https://example.com")
+    fc.now += 0.2
+    assert channel.get("https://example.com").status_code == 200
+
+
+def test_token_bucket_keeps_parallel_workers_spaced() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+
+    barrier = threading.Barrier(4)
+    bucket = TokenBucket(20)
+    def acquire(_):
+        barrier.wait(timeout=5)
+        bucket.acquire()
+        return time.monotonic()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        arrivals = sorted(pool.map(acquire, range(4)))
+    assert arrivals[-1] - arrivals[0] >= 0.14

@@ -153,6 +153,9 @@ services:
   api:
     <<: *backend
     command: ["uvicorn", "bp_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *backend-env
+      BP_MCP_ALLOWED_HOSTS: ${BP_MCP_ALLOWED_HOSTS:-localhost,localhost:*,127.0.0.1,127.0.0.1:*,api,api:*}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health"]
       interval: 10s
@@ -187,6 +190,13 @@ services:
     environment:
       TZ: "Asia/Shanghai"
       BP_API_BASE: "http://api:8000"
+      PGHOST: "db"
+      PGPORT: "5432"
+      PGDATABASE: *pg-database
+      PGUSER: *pg-user
+      PGPASSWORD: *pg-password
+      REDIS_URL: "redis://redis:6379/0"
+      BP_SINGLE_USER_MODE: "true"
       BP_SITE_URL: *site-url
       BP_SESSION_MAX_AGE_DAYS: "7"
       BP_INTERNAL_REVALIDATE_TOKEN: *revalidate-token
@@ -198,6 +208,8 @@ services:
       timeout: 5s
       retries: 20
     depends_on:
+      db:
+        condition: service_healthy
       api:
         condition: service_healthy
     logging: *default-logging

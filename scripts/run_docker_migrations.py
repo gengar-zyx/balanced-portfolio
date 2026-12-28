@@ -35,6 +35,30 @@ logger = logging.getLogger("run_docker_migrations")
 MIGRATION_LOCK_KEY = 704_202_611
 NUMERIC_MIGRATION_RE = re.compile(r"^(\d+)_.+\.sql$")
 MIN_INCREMENTAL_NUM = 51
+_BP_NEXT_IF_GUARD_RE = re.compile(
+    r"^[ \t]*IF\b(?:(?!\bEND\s+IF\s*;).)*?current_database\(\)(?:(?!\bEND\s+IF\s*;).)*?bp_next(?:(?!\bEND\s+IF\s*;).)*?RAISE\s+EXCEPTION(?:(?!\bEND\s+IF\s*;).)*?\bEND\s+IF\s*;",
+    flags=re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+
+
+def _relax_bp_next_guard(sql: str, db_name: str) -> str:
+    """在非 postgres、非 bp_next* 的自定义业务库（如 Docker balanced_portfolio）上，
+    精准剥离上游迁移里硬编码的 `IF ... current_database() ... bp_next ... RAISE EXCEPTION ... END IF;` 护栏，
+    同时保留同块内的其他校验（如 PostgreSQL 18 版本检查）与业务 DDL；
+    也保留不提及 bp_next 的 `current_database() = 'postgres'` 护栏。
+    """
+    normalized = (db_name or "").strip()
+    if (
+        not normalized
+        or normalized == "postgres"
+        or normalized == "bp_next"
+        or normalized.startswith("bp_next_")
+    ):
+        return sql
+    return _BP_NEXT_IF_GUARD_RE.sub(
+        "-- [docker-migrator] relaxed upstream bp_next database guard for custom db;",
+        sql,
+    )
 
 # 旧版无账本表数据卷的自动基线探测（从高到低匹配，命中即认为 <= N 已应用）。
 BASELINE_SENTINELS: tuple[tuple[int, str], ...] = (
@@ -133,6 +157,12 @@ def run_migrations(
         ensure_ledger_table(conn)
         conn.commit()
 
+        db_name = ""
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            row = cur.fetchone()
+            db_name = str(row[0] or "") if row else ""
+
         with conn.cursor() as cur:
             cur.execute("SELECT filename FROM bp_schema_migration")
             existing = {row[0] for row in cur.fetchall()}
@@ -203,7 +233,7 @@ def run_migrations(
             if dry_run:
                 applied_now.append(path.name)
                 continue
-            sql = path.read_text(encoding="utf-8")
+            sql = _relax_bp_next_guard(path.read_text(encoding="utf-8"), db_name)
             digest = file_sha256(path)
             started = time.perf_counter()
             logger.info("执行迁移: %s", path.name)

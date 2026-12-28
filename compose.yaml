@@ -95,6 +95,9 @@ services:
   api:
     <<: *backend
     command: ["uvicorn", "bp_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *backend-env
+      BP_MCP_ALLOWED_HOSTS: ${BP_MCP_ALLOWED_HOSTS:-localhost,localhost:*,127.0.0.1,127.0.0.1:*,api,api:*}
     ports:
       - "${BP_API_BIND_IP:-127.0.0.1}:${BP_API_PORT:-8000}:8000"
     healthcheck:
@@ -137,6 +140,11 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       BP_API_BASE: http://api:8000
+      PGHOST: db
+      PGPORT: "5432"
+      REDIS_URL: redis://redis:6379/0
+      BP_SINGLE_USER_MODE: ${BP_SINGLE_USER_MODE:-false}
+      BP_INTERNAL_SECRET: ${BP_INTERNAL_SECRET:-}
     ports:
       - "${BP_WEB_PORT:-3001}:3000"
     healthcheck:
@@ -145,6 +153,8 @@ services:
       timeout: 5s
       retries: 20
     depends_on:
+      db:
+        condition: service_healthy
       api:
         condition: service_healthy
     logging: *default-logging

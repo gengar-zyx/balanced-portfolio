@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from .api_tokens import ALLOWED_SCOPES
 
@@ -18,6 +19,7 @@ Ratio = str
 DEFAULT_MAX_WEIGHT = 1.0 / 3.0
 DEFAULT_BENCHMARK_KEY = "bond6040"
 DEFAULT_DESCRIPTION = "组合描述"
+DEFAULT_RISK_FREE_RATE = 0.015
 
 
 class AssetOut(BaseModel):
@@ -27,7 +29,7 @@ class AssetOut(BaseModel):
     name: Optional[str] = None
     asset_class: Optional[str] = None
     vendor: Optional[str] = None       # 数据供应商中文短名(东财/新浪/腾讯/中金所/中债)
-    adjust: Optional[str] = None       # 复权类型: bfq/qfq/hfq(仅 ETF 有; None 表示不复权/不适用)
+    adjust: Optional[str] = None       # 复权类型: bfq/hfq(仅 ETF 有; None 表示不复权/不适用)
 
 
 class AssetIn(BaseModel):
@@ -42,12 +44,12 @@ class PortfolioPayloadBase(BaseModel):
     description: str = Field(default=DEFAULT_DESCRIPTION)
     method: Method = "quadrant_inner_sharpe_outer_rp"
     ratio: Ratio = "sharpe"
-    lookback_days: int = 156
+    lookback_days: int = Field(default=156, ge=2, le=5000)
     start_date: date
     benchmark_key: str = DEFAULT_BENCHMARK_KEY
-    max_weight: float = Field(default=DEFAULT_MAX_WEIGHT, gt=0, le=1)
-    rebalance_band: float = 0.05
-    risk_free_rate: Optional[float] = None
+    max_weight: float = Field(default=DEFAULT_MAX_WEIGHT, gt=0, le=1, allow_inf_nan=False)
+    rebalance_band: float = Field(default=0.05, ge=0, le=1, allow_inf_nan=False)
+    risk_free_rate: Optional[float] = Field(default=None, allow_inf_nan=False)
     # 手续费(双边, 万分之几): 买入/卖出均缴; 默认万1.5 = 0.00015
     fee_rate: float = Field(default=0.00015, ge=0, le=0.1)
     # 滑点(双边, 买卖均缴); 默认万1.5 = 0.00015
@@ -63,17 +65,33 @@ class PortfolioPayloadBase(BaseModel):
             raise ValueError("单资产最大权重须在 (0, 1] 之间")
         return v
 
-    @field_validator(
-        "max_weight", "rebalance_band", "risk_free_rate",
-        "fee_rate", "slippage_rate", "stamp_duty_rate",
-    )
+    @field_validator("max_weight", "rebalance_band", "risk_free_rate")
     @classmethod
-    def _round4(cls, v: Optional[float]) -> Optional[float]:
+    def _round4(cls, v: Optional[float], info: ValidationInfo) -> Optional[float]:
         """数值统一 round4, 与 repositories._r4(Decimal HALF_UP, PG numeric round)同口径,
         拦截前端 toFixed/百分号换算的浮点 epsilon(如 0.07000000000000001)。"""
         if v is None:
             return None
-        d = Decimal(str(float(v))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError("数值必须有限")
+        d = Decimal(str(fv)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        out = float(d)
+        # 1e-6 这类在入库精度下等于 0 的上限不能静默通过。
+        if info.field_name == "max_weight" and out <= 0:
+            raise ValueError("单资产最大权重须大于 0")
+        return out
+
+    @field_validator("fee_rate", "slippage_rate", "stamp_duty_rate")
+    @classmethod
+    def _round6(cls, v: Optional[float]) -> Optional[float]:
+        """费率按 DB 6 位小数口径归一，保留 0.00015 等万分级费率。"""
+        if v is None:
+            return None
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError("数值必须有限")
+        d = Decimal(str(fv)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
         return float(d)
 
     @field_validator("risk_free_rate")
@@ -83,10 +101,7 @@ class PortfolioPayloadBase(BaseModel):
 
     @model_validator(mode="after")
     def _risk_free_required_for_sharpe(self):
-        if self.ratio == "sharpe" and self.risk_free_rate is None:
-            raise ValueError("选择夏普比率时必须填写无风险利率")
-        if self.risk_free_rate is None:
-            self.risk_free_rate = 0.0
+        # 当未显式传入 risk_free_rate 时保留 None，由仓库层从 bp_admin_settings 读取动态默认值 (默认 0.015)
         return self
 
 
@@ -195,7 +210,7 @@ class AssetAdminIn(BaseModel):
     category: Optional[str] = None
     start_date: Optional[date] = None
     is_deleted: int = 0
-    adjust: Optional[str] = None      # 复权: bfq/qfq/hfq; 仅 ETF 类目生效, 写入 extra_params
+    adjust: Optional[str] = None      # 复权: bfq/hfq; 仅 ETF 类目生效, 写入 extra_params
 
 
 class AssetSelectableIn(BaseModel):
@@ -320,7 +335,8 @@ class BasketOptimizeIn(BaseModel):
     assets: list[BasketAssetIn] = Field(min_length=1, max_length=64)
     method: str = "risk_parity"
     lookback_days: int = Field(default=156, ge=2, le=5000)
-    risk_free: float = Field(default=0.0, allow_inf_nan=False)
+    risk_free: Optional[float] = Field(default=None, allow_inf_nan=False)
+    max_weight: Optional[float] = Field(default=None, gt=0, le=1, allow_inf_nan=False)
     risk_budget: Optional[dict[str, float]] = None
     start: Optional[date] = None
     end: Optional[date] = None

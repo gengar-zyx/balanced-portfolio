@@ -6,7 +6,7 @@
 用户要求「每天 09:30 出体检报告，异常写 bp_etl_quality_issue」；阈值参考
 docs/superpowers/specs/2026-11-23-unified-market-etl-design.md §8 与
 docs/design/2026-11-27-unified-redesign/data-timeliness-plan.md §5：
-- A 股 ≥0.995、ETF ≥0.96、港股 ≥0.97、基金 ≥0.90（与 bp_etl.registry 同口径）；
+- A 股 ≥0.995、ETF ≥0.96、港股 ≥0.96、基金 ≥0.90（与 bp_etl.registry 同口径）；
 - 跟踪指数行情 ≥0.99、指数估值 ≥0.99、MVI 最新周有值、CFFEX 当日有值；
 - 近 5 年每年交易日覆盖 ≥99.5%（≈242/243；CN 交易日历分母，当年按 YTD）；
 - clean 与 raw 最大日期差 ≤0 天；跨源 PE 相对偏差 <5%；backlog < 1000；
@@ -182,6 +182,35 @@ def expected_trade_date(conn: Any, reference: date) -> Optional[date]:
     return row[0] if row and row[0] is not None else None
 
 
+def _hk_trading_day_on_or_before(day: date) -> date:
+    try:
+        from bp_ingest.holidays_hk import is_hk_trading_day  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        is_hk_trading_day = lambda d: d.isoweekday() <= 5  # noqa: E731
+    cur = day
+    for _ in range(40):
+        if is_hk_trading_day(cur):
+            return cur
+        cur -= timedelta(days=1)
+    return cur
+
+
+def expected_hk_trade_date(conn: Any, reference: date) -> Optional[date]:
+    """<= reference 的最近港股交易日（工作日且非港交所公众假期，独立于 A 股日历）。"""
+    return _hk_trading_day_on_or_before(reference)
+
+
+def _lag_hk_trading_days(as_of: Optional[date], expected: Optional[date]) -> Optional[int]:
+    """as_of → expected 之间的港股交易日数（港股休市日不计入落后）。"""
+    if as_of is None or expected is None or as_of >= expected:
+        return 0 if as_of is not None and expected is not None else None
+    try:
+        from bp_ingest.holidays_hk import hk_trading_days_between  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return (expected - as_of).days
+    return len(hk_trading_days_between(as_of, expected))
+
+
 def _lag_trading_days(conn: Any, as_of: Optional[date], expected: Optional[date]) -> Optional[int]:
     """as_of 到 expected 之间的交易日数（as_of 为空/超前时返回 None/0）。"""
     if as_of is None or expected is None or as_of >= expected:
@@ -230,7 +259,7 @@ def load_latest_run_coverage(
         conn,
         "SELECT achieved_coverage, trade_date FROM bp_etl_run"
         " WHERE dataset = %s AND COALESCE(detail->>'adjust', '') = %s"
-        " ORDER BY run_id DESC LIMIT 1",
+        " ORDER BY trade_date DESC, run_id DESC LIMIT 1",
         (dataset, adjust),
     )
     if not row:
@@ -422,12 +451,16 @@ def load_table_max(conn: Any, sql: str) -> Optional[date]:
 
 def load_clean_raw_lag(conn: Any) -> dict[str, Any]:
     clean_max = load_table_max(conn, "SELECT max(trade_date) FROM bp_quote_clean")
+    # 指数原始表按 CN 交易日历过滤：7×24 源（crypto/dxy）与 Yahoo 合成序列偶发的周末行
+    # 不是 A 股清洗应产出的日期，不能把 raw_max 抬到休市日（否则 clean_raw_lag 永报 error）。
     raw_max = load_table_max(
         conn,
         "SELECT max(trade_date) FROM ("
         " SELECT max(trade_date) AS trade_date FROM bp_stock_quote_daily WHERE adjust = 'bfq'"
         " UNION ALL SELECT max(trade_date) FROM bp_etf_quote_daily WHERE adjust = 'bfq'"
-        " UNION ALL SELECT max(trade_date) FROM bp_index_quote_daily WHERE adjust = 'bfq'"
+        " UNION ALL SELECT max(q.trade_date) FROM bp_index_quote_daily q"
+        "   JOIN bp_trading_calendar c ON c.cal_date = q.trade_date"
+        "    AND c.market = 'CN' AND c.is_trading WHERE q.adjust = 'bfq'"
         ") t",
     )
     lag = (
@@ -616,6 +649,10 @@ def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
     """执行全部检查，返回可序列化报告（不写库）。"""
     reference = reference or default_reference_date()
     expected = expected_trade_date(conn, reference) or reference
+    try:
+        hk_expected = expected_hk_trade_date(conn, reference) or expected
+    except Exception:  # noqa: BLE001 - 纯 mock/无库时退化为 A 股应到日
+        hk_expected = expected
     checks: list[AuditCheck] = []
     master_counts: dict[str, Optional[int]] = {}
     etl_mode = _etl_mode()
@@ -628,6 +665,7 @@ def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
         ("etf", "bfq"), ("etf", "hfq"),
         ("fund_nav", "nav"),
     ):
+        ds_expected = hk_expected if dataset == "hk_stock" else expected
         state_as_of = load_dataset_state(conn, dataset, adjust)
         raw_as_of = load_raw_max(conn, dataset, adjust)
         as_of = max([day for day in (state_as_of, raw_as_of) if day is not None], default=None)
@@ -687,14 +725,19 @@ def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
         except TypeError:
             coverage, run_date = load_latest_run_coverage(conn, dataset, adjust)
         if coverage is None:
-            coverage = load_prev_day_ratio(conn, dataset, adjust, expected)
+            coverage = load_prev_day_ratio(conn, dataset, adjust, ds_expected)
+        lag_value = (
+            _lag_hk_trading_days(as_of, ds_expected)
+            if dataset == "hk_stock"
+            else _lag_trading_days(conn, as_of, ds_expected)
+        )
         checks.append(
             make_check(
                 dataset, f"as_of_lag_trading_days[{adjust}]",
-                _lag_trading_days(conn, as_of, expected), 0, rule="max",
+                lag_value, 0, rule="max",
                 severity="error",
                 detail={"as_of": as_of.isoformat() if as_of else None,
-                        "expected_date": expected.isoformat(),
+                        "expected_date": ds_expected.isoformat(),
                         "state_as_of": state_as_of.isoformat() if state_as_of else None},
             )
         )
@@ -824,7 +867,9 @@ def audit(conn: Any, reference: Optional[date] = None) -> dict[str, Any]:
 
     # 8) 准确性：OHLC / 收益跳变 / 指数跨源
     for dataset in ("a_stock", "hk_stock", "etf", "index_quotes"):
-        accuracy = load_accuracy(conn, dataset, expected)
+        accuracy = load_accuracy(
+            conn, dataset, hk_expected if dataset == "hk_stock" else expected
+        )
         if accuracy is None:
             continue
         total = accuracy["total"]

@@ -1293,6 +1293,7 @@ def run_valuation_ingest(
     enable_fallback: Optional[bool] = None,
     fallback_fetch: Optional[Callable[[str, bool], dict]] = None,
     refresh_latest: bool = True,
+    max_trade_date: Optional[date] = None,
 ) -> dict:
     """抓取 → 落库 → 重算分位 → 刷新最新快照，返回摘要。
 
@@ -1304,7 +1305,10 @@ def run_valuation_ingest(
     - fallback_fetch：fallback 抓取器（签名为 (code, full_history) -> dict），
       默认 fetch_csindex_fallback，测试可注入；
     - refresh_latest：收尾是否刷新 bp_index_valuation_latest 快照（迁移 80 未应用
-      的库会自动跳过，不报错）。
+      的库会自动跳过，不报错）；
+    - max_trade_date：只写 <= 该交易日的行。平安 index_detail 的 updateDate 在
+      次日开盘前就会滚到「今天」，但数据仍是上一交易日快照（2026-12-04 09:00
+      实测会写入 12-04 未来行）；调度侧传「最近已确认交易日」即可过滤。
     """
     started_at = time.perf_counter()
     target_as_of = as_of.date() if isinstance(as_of, datetime) else as_of
@@ -1395,9 +1399,20 @@ def run_valuation_ingest(
                     errors.append(f"{row['index_code']}: {row_exc}")
             valid_codes = [code for code in valid_codes if code in master_ok]
 
+    future_skipped = 0
     for index_code in valid_codes:
         normalized = merged[index_code]
-        trade_date = target_as_of or normalized.get("update_date")
+        raw_trade_date = normalized.get("update_date")
+        if (
+            target_as_of is None
+            and max_trade_date is not None
+            and isinstance(raw_trade_date, date)
+            and raw_trade_date > max_trade_date
+        ):
+            # 开盘前/盘中 updateDate 已滚到当日但数据尚未产生：不写未来行。
+            future_skipped += 1
+            continue
+        trade_date = target_as_of or raw_trade_date
         if not isinstance(trade_date, date):
             errors.append(f"{index_code}: missing trade_date")
             continue
@@ -1487,4 +1502,6 @@ def run_valuation_ingest(
     )
     summary["latest_rows"] = latest_rows
     summary["fallback"] = fallback_summary
+    if future_skipped:
+        summary["future_skipped"] = future_skipped
     return summary

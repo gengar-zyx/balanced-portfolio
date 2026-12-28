@@ -56,8 +56,10 @@ def _symbols(conn) -> list[str]:
             "           WHERE e.etf_code = a.symbol AND e.trade_date >= CURRENT_DATE - 7"
             "      ))"
             "  UNION"
-            "  SELECT c.symbol FROM bp_asset_config c"
-            "   WHERE c.source = 'fx_sina' AND c.is_active = TRUE"
+            # 汇率是外币资产清洗的输入：旧链退役后没有独立任务更新 fx_sina；
+            # 汇率晚一天 → 港股/标普500 等 clean 就晚一天（2026-12-04 HSTECH 卡 12-02 的根因）。
+            "  SELECT c.symbol FROM bp_index_config c"
+            "   WHERE c.source = 'fx_sina' AND c.is_deleted = 0"
             ") AS t"
             " ORDER BY 1",
             (list(TARGET_SOURCES),),

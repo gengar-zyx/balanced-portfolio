@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
@@ -28,17 +29,25 @@ from bp_etl.health import (
     clear_backlog,
     due_backlog,
     due_backlog_dates,
+    ensure_backlog_date,
     finish_run,
     prune_backlog_symbols,
     record_issues,
     record_source_health,
     start_run,
+    touch_backlog_date,
     upsert_backlog,
     upsert_dataset_state,
 )
-from bp_etl.quality import QualityIssue, QualityReport, evaluate, sanitize_bars
+from bp_etl.quality import QualityIssue, QualityReport, evaluate, sanitize_bars, sanitize_navs
 from bp_etl.registry import REGISTRY, DatasetSpec
 from bp_etl.writer import refresh_coverage, write_bars, write_navs
+from bp_ingest.holidays_hk import (
+    hk_trading_days_between,
+    is_hk_holiday,
+    latest_hk_trading_day_on_or_before,
+    previous_hk_trading_day,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,11 +85,28 @@ class WaveResult:
     fetched: int = 0
     written: int = 0
     coverage: float = 0.0
+    missing: int = 0
     ok: bool = False
     skipped: bool = False
     skip_reason: str = ""
     issues: list[QualityIssue] = field(default_factory=list)
     next_retry_in: timedelta | None = None
+
+
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    """判断 runner 的 fetch 是否接受某个关键字参数（兼容旧 runner）。"""
+    if func is None:
+        return False
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.name == name:
+            return True
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 def retry_interval(wave: int) -> timedelta:
@@ -90,9 +116,11 @@ def retry_interval(wave: int) -> timedelta:
 
 
 def default_conn_factory(config: EtlConfig) -> Callable[[], Any]:
-    from bp_ingest.db import connect
+    """返回「调用即得连接」的工厂（run_wave 显式管理连接；run_due/run_backlog 用
+    `with factory() as conn:`——psycopg 连接的上下文管理会在退出时 commit+close）。"""
+    from bp_ingest.db import open_connection
 
-    return lambda: connect(config.db)
+    return lambda: open_connection(config.db)
 
 
 def _now_cn() -> datetime:
@@ -123,6 +151,8 @@ class Orchestrator:
         self._sleep = sleep_fn
         self._write_enabled = config.write_enabled if write_enabled is None else write_enabled
         self._last_retry: dict[tuple[str, str], datetime] = {}
+        self._warned: set[tuple[str, str]] = set()
+        self._backlog_cursor: tuple[str, str] | None = None
         self._legacy_clean_last: datetime | None = None
         self._source_health_totals: dict[tuple[date, str, str, str], dict[str, Any]] = {}
         # backlog 历史日期保留上限（自然日）：**默认关闭 = 永不丢弃**（None）。
@@ -142,6 +172,18 @@ class Orchestrator:
             else:
                 # 0 / 负数 = 明确关闭；正整数 = 显式开启超期丢弃
                 self._backlog_max_age_days = parsed if parsed > 0 else None
+        # 漏日重放窗口（自然日）：last_success 与确认日间隔超过该值时不自动重放（避免
+        # 单轮 run_due 顺序重放几十天把当日 SLA 拖死），只记录质量告警交人工/rebuild。
+        raw_replay = (os.getenv("BP_ETL_REPLAY_MAX_DAYS") or "").strip()
+        self._replay_max_days = 15
+        if raw_replay:
+            try:
+                parsed_replay = int(raw_replay)
+            except ValueError:
+                logger.warning("BP_ETL_REPLAY_MAX_DAYS=%r 非法，使用默认 15 天", raw_replay)
+            else:
+                if parsed_replay > 0:
+                    self._replay_max_days = parsed_replay
 
     # -- calendar -----------------------------------------------------
     def latest_trading_day(self, conn: Any, reference: date) -> date | None:
@@ -154,24 +196,106 @@ class Orchestrator:
             row = cur.fetchone()
         return row[0] if row else None
 
+    def _prev_cn_trading_day(self, conn: Any, before: date) -> date | None:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT max(cal_date) FROM bp_trading_calendar"
+                " WHERE market='CN' AND is_trading AND cal_date < %s",
+                (before,),
+            )
+            row = cur.fetchone()
+        return row[0] if row else None
+
     def confirmed_trade_date(
         self, conn: Any, close_kind: str, now: datetime | None = None
     ) -> date | None:
-        now = now or self._now_fn()
+        now = (now or self._now_fn()).astimezone(CN)
+        if close_kind == "HK":
+            # 港股交易日独立于 A 股日历（工作日且非港交所公众假期）：既跳过港股休市日
+            # （如 12-25 圣诞，A 股开市），也覆盖 A 股休市而港股开市的日子（如国庆期间）。
+            candidate = latest_hk_trading_day_on_or_before(now.date())
+            close_at = CLOSE_TIMES.get(close_kind, dtime(16, 15))
+            if candidate == now.date() and now.timetz().replace(tzinfo=None) < close_at:
+                candidate = previous_hk_trading_day(candidate)
+            return candidate
         candidate = self.latest_trading_day(conn, now.date())
         if candidate is None:
             return None
         close_at = CLOSE_TIMES.get(close_kind, dtime(15, 10))
         if candidate == now.date() and now.timetz().replace(tzinfo=None) < close_at:
+            candidate = self._prev_cn_trading_day(conn, candidate)
+            if candidate is None:
+                return None
+        return candidate
+
+    def missing_trade_dates(
+        self, conn: Any, last_success: date | None, trade_date: date, *, market: str = "CN"
+    ) -> list[date]:
+        """(last_success, trade_date) 之间漏掉、从未成功过的 CN 交易日（升序）。
+
+        - last_success 为 None（从未成功）或间隔超过 `_replay_max_days` 时返回 []：
+          不做自动重放（首拉/长断档由 backlog/rebuild 处理），避免一轮里顺序重放几十天。
+        - market='CN' 以 bp_trading_calendar（market='CN'）为准；
+          market='HK' 用独立港股日历（工作日且非港交所公众假期）。
+        """
+        if last_success is None or last_success >= trade_date:
+            return []
+        if (trade_date - last_success).days > self._replay_max_days:
+            logger.warning(
+                "漏日重放窗口超出（last_success=%s trade_date=%s > %d 天），跳过自动重放",
+                last_success, trade_date, self._replay_max_days,
+            )
+            return []
+        if market == "HK":
+            # 港股交易日 = 工作日且非港交所公众假期（独立于 A 股日历）
+            return [day for day in hk_trading_days_between(last_success, trade_date) if day < trade_date]
+        sql = (
+            "SELECT cal_date FROM bp_trading_calendar"
+            " WHERE market = 'CN' AND is_trading AND cal_date > %s AND cal_date < %s"
+            " ORDER BY cal_date"
+        )
+        with conn.cursor() as cur:
+            cur.execute(sql, (last_success, trade_date))
+            return [row[0] for row in cur.fetchall()]
+
+    def hole_trade_dates(
+        self, conn: Any, dataset: str, adjust: str, last_success: date | None, market: str
+    ) -> list[date]:
+        """last_success 之前重放窗口内「没有 ok 运行记录」的交易日（状态推进过头留下的洞）。
+
+        例：12-25 先成功把 last_success 推进到 12-25，但 12-24 从未成功（无 ok run）——
+        仅比较 last_success 与确认日发现不了这种洞。以 bp_etl_run 的 ok 记录判定
+        （成功波次必写一行 ok），并跳过已有未到期 backlog 退避行的日期（交给 run_backlog）。
+        """
+        if last_success is None:
+            return []
+        start = last_success - timedelta(days=self._replay_max_days)
+        if market == "HK":
+            days = [d for d in hk_trading_days_between(start, last_success) if d < last_success]
+        else:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT max(cal_date) FROM bp_trading_calendar"
-                    " WHERE market='CN' AND is_trading AND cal_date < %s",
-                    (candidate,),
+                    "SELECT cal_date FROM bp_trading_calendar"
+                    " WHERE market = 'CN' AND is_trading AND cal_date > %s AND cal_date < %s"
+                    " ORDER BY cal_date",
+                    (start, last_success),
                 )
-                row = cur.fetchone()
-            return row[0] if row else None
-        return candidate
+                days = [row[0] for row in cur.fetchall()]
+        if not days:
+            return []
+        sql = (
+            "SELECT d.day FROM unnest(%s::date[]) AS d(day)"
+            " WHERE NOT EXISTS (SELECT 1 FROM bp_etl_run r"
+            "   WHERE r.dataset = %s AND r.trade_date = d.day AND r.status = 'ok'"
+            "     AND COALESCE(r.detail->>'adjust', '') = %s)"
+            " AND NOT EXISTS (SELECT 1 FROM bp_etl_backlog b"
+            "   WHERE b.dataset = %s AND b.adjust = %s AND b.trade_date = d.day"
+            "     AND b.next_retry_at > %s)"
+            " ORDER BY d.day"
+        )
+        with conn.cursor() as cur:
+            cur.execute(sql, (days, dataset, adjust, dataset, adjust, self._now_fn()))
+            return [row[0] for row in cur.fetchall()]
 
     # -- state / lock -------------------------------------------------
     def dataset_last_success(self, conn: Any, dataset: str, adjust: str) -> date | None:
@@ -183,6 +307,24 @@ class Orchestrator:
             )
             row = cur.fetchone()
         return row[0] if row else None
+
+    def _runner_expected(
+        self, runner: DatasetRunner, conn: Any, trade_date: date, adjust: str, default: int
+    ) -> int:
+        """与 run_wave 同口径的覆盖率分母（runner.expected_count 存在时优先）。"""
+        fn = getattr(runner, "expected_count", None)
+        if callable(fn):
+            try:
+                try:
+                    value = fn(conn, trade_date, adjust)
+                except TypeError:
+                    value = fn(conn, trade_date)
+            except Exception:  # noqa: BLE001 - 取期望数失败退回 universe 长度
+                logger.warning("expected_count 计算失败 dataset=%s", runner.spec.name, exc_info=True)
+                value = None
+            if value:
+                return int(value)
+        return int(default or 0)
 
     def _try_lock(self, conn: Any, dataset: str) -> bool:
         with conn.cursor() as cur:
@@ -209,18 +351,58 @@ class Orchestrator:
         if runner is None:
             raise KeyError(f"dataset 未注册 runner: {dataset}")
         spec = runner.spec
-        now = now or self._now_fn()
+        now = (now or self._now_fn()).astimezone(CN)
         result = WaveResult(dataset=dataset, adjust=adjust, trade_date=trade_date or now.date(), wave=wave)
-        if not force and now.timetz().replace(tzinfo=None) < spec.schedule_start[adjust]:
+        if adjust not in spec.schedule_start:
+            raise ValueError(f"{dataset} 不支持 {adjust!r}")
+        if (
+            trade_date is not None
+            and spec.close_confirm == "HK"
+            and is_hk_holiday(trade_date)
+        ):
+            # 港股公众假期（如 12-25 圣诞）：港股休市、无行情可抓，不算缺失
+            result.ok = True
+            result.skipped = True
+            result.skip_reason = "market_holiday"
+            return result
+        # 开盘时间门只约束「当日/未来波次」；补历史缺失日（trade_date < 今天）是补洞重放，
+        # 任何时刻都允许跑（否则漏掉的 12-24/12-25 在次轮开盘前永远补不回来）。
+        current_day = trade_date is None or trade_date >= now.date()
+        if (
+            not force
+            and current_day
+            and now.timetz().replace(tzinfo=None) < spec.schedule_start[adjust]
+        ):
             result.skipped = True
             result.skip_reason = "before_schedule"
             return result
-        with self._conn_factory() as conn:
+        if trade_date is not None and (
+            trade_date > now.date()
+            or (trade_date == now.date() and now.time() < CLOSE_TIMES[spec.close_confirm])
+            or (spec.close_confirm in ("A", "FUND") and trade_date.weekday() >= 5)
+        ):
+            result.skipped = True
+            result.skip_reason = "unconfirmed_date"
+            return result
+        conn = self._conn_factory()
+        # 不用 `with conn:`：bp_ingest.db.connect 的上下文退出会再次 commit/rollback，
+        # 连接已断时会抛 OperationalError 覆盖本轮结果（_persist 已显式 commit）。改为
+        # 显式管理连接生命周期，退出/回滚失败只记日志。
+        try:
             if not self._try_lock(conn, dataset):
                 result.skipped = True
                 result.skip_reason = "locked"
                 return result
             try:
+                # 生产 PG 配了 idle_in_transaction_session_timeout=300s：抓取期间连接停在
+                # idle-in-transaction 会被服务端强杀（2026-12-24 23:47 / 12-27 hk_stock 崩溃根因）。
+                # advisory lock 是会话级（COMMIT 不释放），先关掉该超时并结束事务。
+                with conn.cursor() as cur:
+                    cur.execute("SET idle_in_transaction_session_timeout = 0")
+                    # 生产 PG 同时配了 idle_session_timeout=300s：抓取前 COMMIT 后连接处于
+                    # 「空闲会话」状态，长抓取（>5min）同样会被服务端强杀（12-27 hk 根因）
+                    cur.execute("SET idle_session_timeout = 0")
+                conn.commit()
                 trade_date = trade_date or self.confirmed_trade_date(conn, spec.close_confirm, now)
                 if trade_date is None:
                     result.skipped = True
@@ -233,7 +415,15 @@ class Orchestrator:
                     result.skip_reason = "already_done"
                     result.ok = True
                     return result
-                codes = runner.universe(conn)
+                universe_on = getattr(runner, "universe_on", None)
+                if callable(universe_on):
+                    if self.latest_trading_day(conn, trade_date) != trade_date:
+                        result.skipped = True
+                        result.skip_reason = "unconfirmed_calendar"
+                        return result
+                    codes = universe_on(conn, trade_date)
+                else:
+                    codes = runner.universe(conn)
                 if not codes and spec.value_kind != "nav":
                     result.skipped = True
                     result.skip_reason = "empty_universe"
@@ -243,7 +433,27 @@ class Orchestrator:
                 before_channels = self.channels.snapshot()
                 if (os.getenv("BP_ETL_VERIFY_ONLY") or "off").strip().lower() in ("1", "on", "true", "yes"):
                     rows = []
+                elif callable(universe_on):
+                    # 基金净值披露迟到：按库内已落库标的计算 pending，晚披露走历史接口。
+                    # 同一连接读取已落库标的，网络请求前结束事务，保留 session 级锁。
+                    present = self._db_present_symbols(conn, spec, trade_date, adjust)
+                    pending = [code for code in codes if code not in present]
+                    conn.commit()
+                    if pending:
+                        on_kwargs: dict[str, Any] = {"conn": conn}
+                        if _accepts_kwarg(runner.fetch, "today"):
+                            on_kwargs["today"] = now.date()
+                        if _accepts_kwarg(runner.fetch, "now"):
+                            on_kwargs["now"] = now
+                        rows = runner.fetch(
+                            adjust, pending, trade_date, self.channels, **on_kwargs
+                        )
+                    else:
+                        rows = []
                 else:
+                    # 抓取不依赖当前事务：先 COMMIT 结束事务，避免抓取（可能十几分钟）
+                    # 期间连接停在 idle-in-transaction。
+                    conn.commit()
                     rows = runner.fetch(adjust, codes, trade_date, self.channels)
                 channel_delta = diff_snapshots(before_channels, self.channels.snapshot())
                 expected = len(codes)
@@ -257,8 +467,37 @@ class Orchestrator:
                     conn, spec, result, codes, rows, now, expected,
                     channel_delta=channel_delta,
                 )
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001 - 连接已断时 rollback 不得掩盖原始异常
+                    logger.warning(
+                        "ETL rollback 失败 dataset=%s（连接可能已断开）", dataset
+                    )
+                raise
             finally:
-                self._unlock(conn, dataset)
+                try:
+                    self._unlock(conn, dataset)
+                except Exception:  # noqa: BLE001 - 连接已断时解锁失败不得覆盖原始异常
+                    logger.warning(
+                        "ETL advisory unlock 失败 dataset=%s（连接可能已断开）", dataset
+                    )
+        finally:
+            close = getattr(conn, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - 关闭失败不覆盖结果
+                    pass
+
+    @staticmethod
+    def _valid_condition(spec: DatasetSpec, adjust: str) -> str:
+        if spec.value_kind == "nav":
+            return " AND nav>0 AND nav<'Infinity'::numeric AND (acc_nav IS NULL OR (acc_nav>0 AND acc_nav<'Infinity'::numeric))"
+        suffix = " AND close>0 AND close<'Infinity'::numeric"
+        if adjust == "hfq" and spec.name == "etf":
+            suffix += " AND source NOT LIKE '%%:ratio'"
+        return suffix
 
     def _db_coverage(
         self,
@@ -284,27 +523,31 @@ class Orchestrator:
             if spec.value_kind == "nav":
                 if keys is None:
                     cur.execute(
-                        "SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily WHERE trade_date = %s",
+                        "SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily WHERE trade_date = %s"
+                        + self._valid_condition(spec, adjust),
                         (trade_date,),
                     )
                 else:
                     cur.execute(
                         "SELECT count(DISTINCT fund_code) FROM bp_fund_nav_daily"
-                        " WHERE trade_date = %s AND fund_code = ANY(%s)",
+                        " WHERE trade_date = %s AND fund_code = ANY(%s)"
+                        + self._valid_condition(spec, adjust),
                         (trade_date, keys),
                     )
             else:
                 if keys is None:
                     cur.execute(
                         f"SELECT count(DISTINCT {spec.key_column}) FROM {spec.table}"
-                        " WHERE trade_date = %s AND adjust = %s",
+                        " WHERE trade_date = %s AND adjust = %s"
+                        + self._valid_condition(spec, adjust),
                         (trade_date, adjust),
                     )
                 else:
                     cur.execute(
                         f"SELECT count(DISTINCT {spec.key_column}) FROM {spec.table}"
                         " WHERE trade_date = %s AND adjust = %s"
-                        f" AND {spec.key_column} = ANY(%s)",
+                        f" AND {spec.key_column} = ANY(%s)"
+                        + self._valid_condition(spec, adjust),
                         (trade_date, adjust, keys),
                     )
             row = cur.fetchone()
@@ -317,13 +560,15 @@ class Orchestrator:
         with conn.cursor() as cur:
             if spec.value_kind == "nav":
                 cur.execute(
-                    "SELECT DISTINCT fund_code FROM bp_fund_nav_daily WHERE trade_date = %s",
+                    "SELECT DISTINCT fund_code FROM bp_fund_nav_daily WHERE trade_date = %s"
+                    + self._valid_condition(spec, adjust),
                     (trade_date,),
                 )
             else:
                 cur.execute(
                     f"SELECT DISTINCT {spec.key_column} FROM {spec.table}"
-                    " WHERE trade_date = %s AND adjust = %s",
+                    " WHERE trade_date = %s AND adjust = %s"
+                    + self._valid_condition(spec, adjust),
                     (trade_date, adjust),
                 )
             return {row[0] for row in cur.fetchall()}
@@ -348,7 +593,10 @@ class Orchestrator:
         run_id = start_run(conn, run)
         issues: list[QualityIssue] = []
         if spec.value_kind == "nav":
-            written = write_navs(conn, rows) if self._write_enabled else 0
+            good, issues = sanitize_navs(rows, trade_date, codes)
+            written = write_navs(conn, good) if self._write_enabled else 0
+            if self._write_enabled:
+                refresh_coverage(conn, spec, [r.fund_code for r in good])
             if expected <= 0 and written > 0:
                 expected = written
             # FundNavRunner.expected_count 以全表上一交易日为分母（em_rankhandler 批量抓全市场），
@@ -359,11 +607,23 @@ class Orchestrator:
                     conn, spec, trade_date, result.adjust, expected, codes=cov_codes
                 )
                 if self._write_enabled
-                else 0.0
+                else (len(good) / expected if expected else 0.0)
             )
             report = QualityReport(ok=coverage >= spec.coverage_min, coverage=coverage)
         else:
             good, issues = sanitize_bars(spec.name, rows, today=now.date())
+            if spec.name in ("a_stock", "etf"):
+                eligible = set(codes)
+                matched = []
+                for bar in good:
+                    if bar.symbol in eligible and bar.trade_date == trade_date and bar.adjust == result.adjust:
+                        matched.append(bar)
+                    else:
+                        issues.append(QualityIssue(
+                            spec.name, "unexpected_bar", "error", bar.symbol, bar.trade_date,
+                            {"source": bar.source, "adjust": bar.adjust, "requested_day": str(trade_date)},
+                        ))
+                good = matched
             written = write_bars(conn, spec, good) if self._write_enabled else 0
             if self._write_enabled:
                 refresh_coverage(conn, spec, sorted({bar.symbol for bar in good}))
@@ -394,55 +654,52 @@ class Orchestrator:
 
         if self._write_enabled:
             present = self._db_present_symbols(conn, spec, trade_date, result.adjust)
-            if spec.value_kind == "nav":
-                got_symbols = {row.fund_code for row in rows if row.trade_date == trade_date}
-                missing = [code for code in codes if code not in got_symbols]
-            else:
-                missing = [code for code in codes if code not in present]
         else:
-            got_symbols = (
-                {row.fund_code for row in rows if row.trade_date == trade_date}
+            present = (
+                {row.fund_code for row in good if row.trade_date == trade_date}
                 if spec.value_kind == "nav"
-                else {bar.symbol for bar in rows if bar.trade_date == trade_date}
+                else {bar.symbol for bar in good if bar.trade_date == trade_date}
             )
-            missing = [code for code in codes if code not in got_symbols]
+        missing = [code for code in codes if code not in present]
+        result.missing = len(missing)
 
         run.status = "ok" if report.ok else "catching_up"
         run.achieved_coverage = report.coverage
         run.rows_written = written
         run.errors = len([issue for issue in issues if issue.severity == "error"])
-        run.detail = {"adjust": result.adjust, "missing": len(missing), "issues": len(issues)}
+        run.detail = {"adjust": result.adjust, "expected": expected, "missing": len(missing), "issues": len(issues)}
         finish_run(conn, run_id, run)
         record_issues(conn, issues)
         self._record_source_health(
             conn, spec, trade_date, report.coverage, channel_delta=channel_delta
         )
 
-        if report.ok:
-            if self._write_enabled:
-                upsert_dataset_state(conn, spec.name, result.adjust, trade_date, run_id)
-                clear_backlog(conn, spec.name, trade_date, result.adjust)
-        else:
+        if report.ok and self._write_enabled:
+            upsert_dataset_state(conn, spec.name, result.adjust, trade_date, run_id)
+        if missing or not report.ok:
             result.next_retry_in = retry_interval(result.wave)
             if self._write_enabled:
-                # 清理已补齐标的的旧 backlog 行，避免其过期的 next_retry_at 导致每分钟重复触发追赶。
-                if present:
-                    clear_backlog(
-                        conn,
-                        spec.name,
-                        trade_date,
-                        result.adjust,
-                        symbols=sorted(present),
-                    )
+                # 对账：本波已入库的标的不再属于 backlog。否则「后来补上」的条目
+                # 会永久重试（2026-12-04 港股 backlog 膨胀到 1,455 条，其中 1,235 条已有数据）。
+                satisfied = [code for code in codes if code in present]
+                if satisfied:
+                    clear_backlog(conn, spec.name, trade_date, result.adjust, satisfied)
                 upsert_backlog(
                     conn,
                     dataset=spec.name,
                     trade_date=trade_date,
                     adjust=result.adjust,
                     symbols=missing,
-                    reason=f"coverage={report.coverage:.4f}<{spec.coverage_min}",
+                    reason=f"coverage={report.coverage:.4f} missing={len(missing)}",
                     next_retry_at=now + result.next_retry_in,
                 )
+                # dataset 级 backlog 行（漏日重放登记）同步退避，否则每轮 60s 立刻重试
+                touch_backlog_date(
+                    conn, spec.name, trade_date, result.adjust,
+                    now + result.next_retry_in,
+                )
+        elif self._write_enabled:
+            clear_backlog(conn, spec.name, trade_date, result.adjust)
         conn.commit()
         self._maybe_refresh_legacy_clean(conn, spec, now, result, report)
         self._record_dataset_freshness(conn, spec, trade_date, result, report)
@@ -503,12 +760,20 @@ class Orchestrator:
         if key is None:
             return
         try:
+            # 历史补洞（trade_date < 已追平的最新成功日）不得回写 freshness：否则旧日期的
+            # lagging 会覆盖新日期的 ok 状态（record_freshness 不回退 as_of 但会覆盖 status）。
+            last_success = self.dataset_last_success(conn, spec.name, result.adjust)
+            if isinstance(last_success, date) and trade_date < last_success:
+                return
             from bp_api.freshness import record_freshness  # noqa: PLC0415 - 惰性导入
 
             record_freshness(
                 conn,
                 key,
                 trade_date,
+                # 追平只看覆盖率门（report.ok）：停牌/退市/长期无行情的标的在
+                # universe 里但天然缺失（如 hk 830 只、a_stock 15 只），missing>0
+                # 是常态；若要求 missing==0 永远写不出 ok，徽标永久 lagging。
                 status="ok" if report.ok else "lagging",
                 source="bp_etl",
                 meta={
@@ -516,11 +781,17 @@ class Orchestrator:
                     "adjust": result.adjust,
                     "coverage": round(float(report.coverage or 0.0), 6),
                     "written": int(result.written or 0),
+                    "missing": result.missing,
                     "wave": result.wave,
                 },
             )
+            conn.commit()
         except Exception:  # noqa: BLE001
             logger.warning("写入数据新鲜度失败 dataset=%s", spec.name, exc_info=True)
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _record_backlog_expired(
         self,
@@ -627,7 +898,13 @@ class Orchestrator:
         return {item.strip() for item in raw.split(",") if item.strip()}
 
     def run_due(self, *, now: datetime | None = None, force: bool = False) -> list[WaveResult]:
-        """执行所有已到期且未追平的波次：按 target_time 升序（越逾期越先跑，保障 SLA）。"""
+        """执行所有已到期且未追平的波次：按 target_time 升序（越逾期越先跑，保障 SLA）。
+
+        同时为漏掉的交易日（last_success 与确认日之间的 CN 交易日，如服务故障/内存门
+        跳过的那天）生成补洞候选：先跑当日波次，再按日期升序重放历史缺口（force=True），
+        并在短事务里为缺口日期登记 dataset 级 backlog 行（失败可跨轮/跨日续跑）。
+        单个 candidate 异常只影响该 candidate（记录日志并退避），不得拖垮整轮。
+        """
         from datetime import time as _time
 
         now = now or self._now_fn()
@@ -636,7 +913,8 @@ class Orchestrator:
         # 耗时数十分钟）放到事务外执行。此前把 run_wave 放在 with conn 内会让外层
         # 连接长时间 idle-in-transaction，一旦设置了 idle_in_transaction_session_timeout
         # 就会被 PostgreSQL 杀掉（2026-12-03 ETL 连续崩溃事故根因）。
-        candidates: list[tuple[_time, str, str, date]] = []
+        # group: 0=当日波次（按 target_time 排），1=漏日补洞（按日期升序，排在当日之后）。
+        candidates: list[tuple[int, _time, str, str, date]] = []
         with self._conn_factory() as conn:
             confirmed: dict[str, date | None] = {}
             skipped = self._skipped_datasets()
@@ -653,21 +931,89 @@ class Orchestrator:
                 keys = ("nav",) if runner.spec.value_kind == "nav" else runner.spec.adjust_modes
                 for adjust in keys:
                     last = self.dataset_last_success(conn, name, adjust)
+                    market = "HK" if runner.spec.close_confirm == "HK" else "CN"
+                    replayable = adjust not in getattr(runner, "snapshot_adjusts", ())
+                    target_for_hole = runner.spec.target_time.get(adjust) or _time(23, 59)
                     if last is not None and last >= trade_date and not force:
+                        # 状态已追平：仍检查窗口内是否有「无 ok 记录」的洞（状态推进过头）。
+                        if replayable:
+                            for hole in self.hole_trade_dates(
+                                conn, name, adjust, last, market
+                            ):
+                                if self._write_enabled:
+                                    ensure_backlog_date(
+                                        conn, name, hole, adjust, "hole_trade_date",
+                                        now + RETRY_INITIAL,
+                                    )
+                                candidates.append((1, target_for_hole, name, adjust, hole))
                         continue
                     key = (name, adjust)
                     next_at = self._last_retry.get(key)
                     if next_at is not None and now < next_at and not force:
                         continue
                     target = runner.spec.target_time.get(adjust) or _time(23, 59)
-                    candidates.append((target, name, adjust, trade_date))
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        for _target, name, adjust, trade_date in candidates:
-            outcome = self.run_wave(
-                name, adjust, trade_date=trade_date, wave=1, now=now, force=force
-            )
-            outcomes.append(outcome)
+                    market = "HK" if runner.spec.close_confirm == "HK" else "CN"
+                    replayable = adjust not in getattr(runner, "snapshot_adjusts", ())
+                    missed_dates: list[date] = []
+                    if replayable:
+                        missed_dates = self.missing_trade_dates(
+                            conn, last, trade_date, market=market
+                        )
+                    elif last is not None and last < trade_date and (name, adjust) not in self._warned:
+                        # 快照型口径（a_stock bfq/hfq、etf bfq 取实时快照）无法按历史日期重放：
+                        # 只告警并落一条质量告警，绝不静默吞掉；补数需用历史 K 线回填脚本。
+                        self._warned.add((name, adjust))
+                        logger.warning(
+                            "漏日无法自动重放（快照型数据源不支持历史日期）dataset=%s adjust=%s "
+                            "last_success=%s trade_date=%s",
+                            name, adjust, last, trade_date,
+                        )
+                        try:
+                            record_issues(conn, [QualityIssue(
+                                dataset=name, kind="missed_history_unsupported",
+                                severity="warning", trade_date=last,
+                                detail={
+                                    "adjust": adjust, "last_success": str(last),
+                                    "target": str(trade_date),
+                                    "reason": "snapshot source cannot replay historical date; use kline backfill",
+                                },
+                            )])
+                        except Exception:  # noqa: BLE001
+                            logger.warning("记录 missed_history_unsupported 告警失败", exc_info=True)
+                    for missed in missed_dates:
+                        if self._write_enabled:
+                            ensure_backlog_date(
+                                conn, name, missed, adjust, "missed_trade_date",
+                                now + RETRY_INITIAL,
+                            )
+                        candidates.append((1, target, name, adjust, missed))
+                    candidates.append((0, target, name, adjust, trade_date))
+
+        def _order(item: tuple[int, _time, str, str, date]) -> tuple:
+            group, target, name, _adjust, day = item
+            return (group, day, target, name)
+
+        candidates.sort(key=_order)
+        for group, _target, name, adjust, trade_date in candidates:
             key = (name, adjust)
+            replay = group == 1
+            try:
+                outcome = self.run_wave(
+                    name, adjust, trade_date=trade_date, wave=1, now=now,
+                    force=force or replay,
+                )
+            except Exception:  # noqa: BLE001 - 单个 candidate 失败不得中断整轮
+                logger.exception(
+                    "ETL 波次异常（隔离，继续后续 candidate）dataset=%s adjust=%s trade_date=%s",
+                    name, adjust, trade_date,
+                )
+                if not replay:
+                    self._last_retry[key] = now + RETRY_INITIAL
+                continue
+            outcomes.append(outcome)
+            if replay:
+                # 历史补洞失败由 backlog（run_backlog）续跑，不占用当日波次的退避窗口
+                continue
             if not outcome.ok and not outcome.skipped:
                 self._last_retry[key] = now + (outcome.next_retry_in or RETRY_INITIAL)
             elif outcome.skip_reason == "empty_universe":
@@ -686,110 +1032,135 @@ class Orchestrator:
         """
         now = now or self._now_fn()
         outcomes: list[WaveResult] = []
+        skipped = self._skipped_datasets()
+        pairs: list[tuple[str, str]] = []
+        for name, runner in self.runners.items():
+            if name in skipped:
+                continue
+            keys = ("nav",) if runner.spec.value_kind == "nav" else runner.spec.adjust_modes
+            for adjust in keys:
+                pairs.append((name, adjust))
+        if not pairs:
+            return outcomes
+        # 轮转游标：limit=1 时不总是从 a_stock/bfq 开始（否则它永远占住唯一槽位，
+        # 饿死其它数据集/口径的 backlog；2026-12-25 审计发现）。
+        if self._backlog_cursor in pairs:
+            start = (pairs.index(self._backlog_cursor) + 1) % len(pairs)
+        else:
+            start = 0
+        order = pairs[start:] + pairs[:start]
         with self._conn_factory() as conn:
-            skipped = self._skipped_datasets()
-            for name, runner in self.runners.items():
-                if name in skipped:
-                    continue
+            for name, adjust in order:
                 if limit is not None and len(outcomes) >= limit:
                     break
-                keys = ("nav",) if runner.spec.value_kind == "nav" else runner.spec.adjust_modes
-                for adjust in keys:
+                runner = self.runners[name]
+                self._backlog_cursor = (name, adjust)
+                # --- 对账 1/3：以「当前 universe」收敛旧 universe 的 backlog symbol 行 ---
+                # 旧链 universe 口径收敛（9,600 -> 可交易子集）后，旧 universe 的
+                # symbol 行永远不会被重放（9,434/9,496 条空转的根因），每轮先按
+                # 当前 universe 删除这些行；universe 为空（异常态）时不动 backlog。
+                universe_on = getattr(runner, "universe_on", None)
+                try:
+                    codes = [] if callable(universe_on) else runner.universe(conn)
+                except Exception:  # noqa: BLE001 - universe 异常不影响其它 dataset
+                    logger.warning("backlog 对账取 universe 失败 dataset=%s", name, exc_info=True)
+                    codes = []
+                expected = len(codes)
+                if codes and self._write_enabled:
+                    try:
+                        pruned = prune_backlog_symbols(conn, name, adjust, codes)
+                    except Exception:  # noqa: BLE001
+                        logger.warning("backlog 旧 universe 清理失败 dataset=%s", name, exc_info=True)
+                        pruned = 0
+                    if pruned:
+                        conn.commit()
+                        logger.info(
+                            "backlog 旧 universe 条目收敛 %s/%s: 删除 %d 条（当前 universe=%d）",
+                            name, adjust, pruned, len(codes),
+                        )
+                # --- 对账 2/3：逐 backlog trade_date 按当前 universe 覆盖率判定 ---
+                # 关键：以 backlog 自身 trade_date 重放（此前误用"当前确认日"，
+                # 导致历史缺口条目永不清理、每小时重复空跑）。
+                backlog_dates = due_backlog_dates(conn, name, adjust, now, limit=5)
+                for trade_date in backlog_dates:
                     if limit is not None and len(outcomes) >= limit:
                         break
-                    # --- 对账 1/3：以「当前 universe」收敛旧 universe 的 backlog symbol 行 ---
-                    # 旧链 universe 口径收敛（9,600 -> 可交易子集）后，旧 universe 的
-                    # symbol 行永远不会被重放（9,434/9,496 条空转的根因），每轮先按
-                    # 当前 universe 删除这些行；universe 为空（异常态）时不动 backlog。
-                    try:
-                        codes = runner.universe(conn)
-                    except Exception:  # noqa: BLE001 - universe 异常不影响其它 dataset
-                        logger.warning("backlog 对账取 universe 失败 dataset=%s", name, exc_info=True)
-                        codes = []
-                    expected = len(codes)
-                    if codes:
-                        try:
-                            pruned = prune_backlog_symbols(conn, name, adjust, codes)
-                        except Exception:  # noqa: BLE001
-                            logger.warning("backlog 旧 universe 清理失败 dataset=%s", name, exc_info=True)
-                            pruned = 0
-                        if pruned:
+                    if runner.spec.close_confirm == "HK" and is_hk_holiday(trade_date):
+                        # 港股公众假期无行情，误入 backlog 直接清理
+                        if self._write_enabled:
+                            clear_backlog(conn, name, trade_date, adjust)
                             conn.commit()
-                            logger.info(
-                                "backlog 旧 universe 条目收敛 %s/%s: 删除 %d 条（当前 universe=%d）",
-                                name, adjust, pruned, len(codes),
-                            )
-                    # --- 对账 2/3：逐 backlog trade_date 按当前 universe 覆盖率判定 ---
-                    # 关键：以 backlog 自身 trade_date 重放（此前误用"当前确认日"，
-                    # 导致历史缺口条目永不清理、每小时重复空跑）。
-                    backlog_dates = due_backlog_dates(conn, name, adjust, now, limit=5)
-                    for trade_date in backlog_dates:
-                        if limit is not None and len(outcomes) >= limit:
-                            break
-                        # 先按库内覆盖对账：历史缺口可能已被回退/因子路径补齐，
-                        # 无需再发慢请求，直接清 backlog（避免每小时重复空跑）。
-                        date_expected = expected
-                        expected_fn = getattr(runner, "expected_count", None)
-                        if callable(expected_fn):
-                            try:
-                                date_expected = int(expected_fn(conn, trade_date, adjust) or date_expected)
-                            except TypeError:
-                                date_expected = int(expected_fn(conn, trade_date) or date_expected)
-                            except Exception:  # noqa: BLE001
-                                pass
+                        continue
+                    if callable(universe_on):
+                        codes = universe_on(conn, trade_date)
+                        if codes and self._write_enabled:
+                            prune_backlog_symbols(conn, name, adjust, codes, trade_date=trade_date)
+                    if not codes:
+                        continue
+                    # 先按库内覆盖对账：历史缺口可能已被回退/因子路径补齐，
+                    # 无需再发慢请求，直接清 backlog（避免每小时重复空跑）。
+                    # 分母与 run_wave 同口径：有 expected_count 的 runner 用它（legacy_index hfq
+                    # 只认 124 只有效配置、hk_stock 只认上一活跃日集合），不能用 len(universe)。
+                    expected = self._runner_expected(runner, conn, trade_date, adjust, len(codes))
+                    try:
                         cov_codes = (
                             codes
                             if (
                                 codes
                                 and (
                                     runner.spec.value_kind != "nav"
-                                    or date_expected <= len(codes)
+                                    or expected <= len(codes)
                                 )
                             )
                             else None
                         )
-                        try:
-                            coverage = self._db_coverage(
-                                conn, runner.spec, trade_date, adjust, date_expected,
-                                codes=cov_codes,
-                            )
-                        except Exception:  # noqa: BLE001
-                            coverage = 0.0
-                        if coverage >= runner.spec.coverage_min:
-                            if self._write_enabled:
-                                upsert_dataset_state(conn, name, adjust, trade_date, None)
-                            cleared = clear_backlog(conn, name, trade_date, adjust)
-                            conn.commit()
-                            logger.info(
-                                "backlog 对账已达标，清理 %s/%s %s (%d 条, coverage=%.4f)",
-                                name, adjust, trade_date, cleared, coverage,
-                            )
-                            continue
-                        # --- 对账 3/3：**仅显式开启**时才放弃超期历史日期 ---
-                        # 默认（None）不丢弃：长假/源故障 >5 天的真实缺口会继续跨日
-                        # 无限重试，直到补齐，绝不静默留下永久空洞。显式开启时丢弃
-                        # 必须落 bp_etl_quality_issue/health 告警，可审计。
-                        age_days = (now.date() - trade_date).days
-                        if (
-                            self._backlog_max_age_days is not None
-                            and age_days > self._backlog_max_age_days
-                        ):
-                            dropped = clear_backlog(conn, name, trade_date, adjust)
-                            self._record_backlog_expired(
-                                conn, name, adjust, trade_date, age_days, dropped
-                            )
-                            conn.commit()
-                            continue
-                        # run_wave 自开连接；先把外层的对账事务提交掉，
-                        # 否则波次运行期间外层连接 idle-in-transaction 会被 PG 超时杀掉。
-                        conn.commit()
-                        retry_wave = 4 if trade_date < now.date() else 2
-                        outcomes.append(
-                            self.run_wave(
-                                name, adjust, trade_date=trade_date,
-                                wave=retry_wave, now=now, force=True,
-                            )
+                        coverage = self._db_coverage(
+                            conn, runner.spec, trade_date, adjust, expected,
+                            codes=cov_codes,
                         )
+                    except Exception:  # noqa: BLE001
+                        coverage = 0.0
+                    gate_ready = True
+                    # 追平阈值与 _persist/evaluate 同口径（spec.coverage_min）：停牌/退市/
+                    # 晚披露标的天然让覆盖率 <1.0，若要求 1.0 才清 backlog，合格日期会
+                    # 永久占用唯一槽位并饿死其它数据集（a_stock 0.9969 曾卡死 hk/fund）。
+                    covered_enough = coverage >= float(runner.spec.coverage_min)
+                    if covered_enough and self._write_enabled:
+                        cleared = clear_backlog(conn, name, trade_date, adjust)
+                        # 缺口已被回退/因子路径补齐时，同步推进 dataset state：
+                        # 只清 backlog 不推进 state 会让健康面板/审计一直显示滞后。
+                        upsert_dataset_state(conn, name, adjust, trade_date, None)
+                        conn.commit()
+                        logger.info(
+                            "backlog 对账已达标，清理 %s/%s %s (%d 条, coverage=%.4f)",
+                            name, adjust, trade_date, cleared, coverage,
+                        )
+                        continue
+                    # --- 对账 3/3：**仅显式开启**时才放弃超期历史日期 ---
+                    # 默认（None）不丢弃：长假/源故障 >5 天的真实缺口会继续跨日
+                    # 无限重试，直到补齐，绝不静默留下永久空洞。显式开启时丢弃
+                    # 必须落 bp_etl_quality_issue/health 告警，可审计。
+                    age_days = (now.date() - trade_date).days
+                    if (
+                        self._write_enabled and self._backlog_max_age_days is not None
+                        and age_days > self._backlog_max_age_days
+                    ):
+                        dropped = clear_backlog(conn, name, trade_date, adjust)
+                        self._record_backlog_expired(
+                            conn, name, adjust, trade_date, age_days, dropped
+                        )
+                        conn.commit()
+                        continue
+                    # run_wave 自开连接；先把外层的对账事务提交掉，
+                    # 否则波次运行期间外层连接 idle-in-transaction 会被 PG 超时杀掉。
+                    conn.commit()
+                    outcomes.append(
+                        self.run_wave(
+                            name, adjust, trade_date=trade_date,
+                            wave=2, now=now, force=True,
+                        )
+                    )
+
         return outcomes
 
     def service(self) -> None:

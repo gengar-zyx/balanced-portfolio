@@ -811,3 +811,199 @@ def test_quotes_latest_endpoint_parses_and_rejects(monkeypatch):
     assert seen["on_date"] == date(2026, 9, 18)
     assert body["date"] == "2026-09-18"
     assert [qq and qq["symbol"] for qq in body["quotes"]] == ["510300", "000300"]
+
+
+def test_detect_status_does_not_mutate_spec_in_place(weekday_cal):
+    """_detect_status 不得原地修改传入 spec['already_ki']。"""
+    import pandas as pd
+    from bp_api.quant.otc.pricer import _detect_status, _rebased_series
+
+    idx = pd.date_range("2021-03-15", "2021-06-01", freq="B")
+    market = pd.Series([100.0 - i * 1.5 for i in range(len(idx))], index=idx)
+    rebased = _rebased_series(market, date(2021, 3, 15), 100.0)
+    spec = {
+        "product_type": "snowball",
+        "already_ki": False,
+        "ko_barrier_pct": 103.0,
+        "ki_barrier_pct": 75.0,
+        "lock_term_months": 0,
+    }
+    status, _, _, _, _ = _detect_status(
+        spec, weekday_cal, 100.0, date(2021, 3, 15), date(2022, 3, 15),
+        date(2021, 6, 1), rebased,
+    )
+    assert status == "knocked_in"
+    assert spec["already_ki"] is False
+
+
+def test_otc_schema_dual_clock_and_rebate_mode():
+    from bp_api.schemas_otc import OtcPriceIn
+
+    model = OtcPriceIn(
+        product_type="snowball",
+        underlying_symbol="000300",
+        start_date=date(2026, 1, 5),
+        maturity_date=date(2027, 1, 5),
+        s0=4000.0,
+        vol=0.2,
+        coupon_out=0.15,
+    )
+    assert model.coupon_day_count == "ACT365"
+    assert model.discount_day_count == "BUS252"
+    assert model.rebate_mode == "fixed"
+
+
+def test_repositories_otc_has_no_akshare_import():
+    import ast
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parents[1] / "repositories_otc.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name != "akshare" and not alias.name.startswith("akshare.") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module is None or not node.module.startswith("akshare")
+
+
+def test_events_have_payment_dates_and_expiry_event(weekday_cal):
+    """观察日与支付日分列：事件附 T+1 支付日；到期时产生 expired 事件；meta 带时钟与日历置信度。"""
+    import pandas as pd
+
+    spec = {
+        **_golden_spec(),
+        "valuation_date": "2022-03-15",
+        "spot": 100.0,
+        "compute_pnl": False,
+    }
+    res = price_deal(spec, weekday_cal)
+    assert res.status == "expired"
+    expired = [e for e in res.chart["events"] if e["type"] == "expired"]
+    assert len(expired) == 1
+    assert expired[0]["date"] == "2022-03-15"
+    # 2022-03-15 为周二 → 下一交易日 2022-03-16
+    assert expired[0]["payment_date"] == "2022-03-16"
+    for ev in res.chart["events"]:
+        assert ev.get("payment_date") is not None
+    payments = res.chart["ko_observation_payments"]
+    assert payments and payments[0]["observation_date"] == "2021-04-15"
+    assert payments[0]["payment_date"] == "2021-04-16"
+    # 到期观察日（2022-03-15）的支付日为下一交易日
+    assert payments[-1] == {"observation_date": "2022-03-15", "payment_date": "2022-03-16"}
+    assert res.meta["coupon_day_count"] == "ACT365"
+    assert res.meta["discount_day_count"] == "BUS252"
+    assert res.meta["calendar_confidence"] is None  # 纯日历视图无 DB 置信度字段时留空
+
+
+def test_weekend_maturity_rolls_ko_expiry_and_payment_dates(weekday_cal):
+    """周末到期按 following 顺延至周一：周一收盘触发 KO/到期结算价/事件/支付日全部使用顺延日。"""
+    import pandas as pd
+
+    days = pd.bdate_range("2021-03-15", "2022-03-21")
+    flat = pd.Series(100.0, index=days)
+
+    base = {
+        **_golden_spec(),
+        "maturity_date": "2022-03-19",  # 周六 → 顺延 2022-03-21（周一）
+        "valuation_date": "2022-03-21",
+        "spot": 100.0,
+        "compute_pnl": False,
+        "n_paths": 2000,
+    }
+    base.pop("ko_observation_dates", None)
+
+    # 周一收盘 110 → 最终观察日触发敲出（若沿用原始周六到期日则会被完全忽略）
+    ko_market = flat.copy()
+    ko_market.iloc[-1] = 110.0
+    ko = price_deal(base, weekday_cal, market=ko_market)
+    assert ko.status == "knocked_out"
+    assert ko.meta["ko_date"] == "2022-03-21"
+    ko_events = [e for e in ko.chart["events"] if e["type"] == "knock_out"]
+    assert len(ko_events) == 1
+    assert ko_events[0]["date"] == "2022-03-21"
+    assert ko_events[0]["payment_date"] == "2022-03-22"
+    assert ko.chart["dates"][-1] == "2022-03-21"
+    assert ko.chart["ko_observation_payments"][-1]["observation_date"] == "2022-03-21"
+
+    # 未敲出 → 到期结算使用周一收盘价（110 而非周五 100）
+    expired = price_deal({**base, "ko_barrier_pct": 200.0}, weekday_cal, market=ko_market)
+    assert expired.status == "expired"
+    assert expired.meta["maturity_spot"] == pytest.approx(110.0)
+    exp_events = [e for e in expired.chart["events"] if e["type"] == "expired"]
+    assert len(exp_events) == 1
+    assert exp_events[0]["date"] == "2022-03-21"
+    assert exp_events[0]["payment_date"] == "2022-03-22"
+    assert exp_events[0]["level"] == pytest.approx(110.0)
+
+
+def test_payment_date_spans_long_holiday_with_calendar_buffer():
+    """春节长假：日历视图缓冲 21 天覆盖到下一交易日，支付日/递延不再退化为 T+0。"""
+    from bp_api import repositories_otc as rotc
+    from bp_api.quant.otc.pricer import _payment_date_iso
+
+    class _Conn:
+        def cursor(self):
+            class _Cur:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def execute(self, *a, **k):
+                    pass
+
+                def fetchall(self):
+                    return []
+
+            return _Cur()
+
+    view = rotc.load_calendar_view(_Conn(), date(2025, 2, 13), date(2026, 2, 13))
+    assert view.last >= date(2026, 2, 24)
+    assert view.next_trading_day(date(2026, 2, 13), inclusive=False) == date(2026, 2, 24)
+    assert view.roll(date(2026, 2, 16)) == date(2026, 2, 24)
+    assert _payment_date_iso(view, "2026-02-13") == "2026-02-24"
+    assert _payment_date_iso(view, "2026-02-24") == "2026-02-25"
+    # 视图未覆盖下一交易日时返回 None，而不是退回 T+0 同日
+    truncated = TradingCalendarView(d for d in view.days if d <= date(2026, 2, 13))
+    assert _payment_date_iso(truncated, "2026-02-13") is None
+
+
+def test_observation_dates_endpoint_rolls_start_and_maturity(weekday_cal, monkeypatch):
+    """观察日/BUS252 与定价引擎同口径：起始日、到期日非交易日均先 following 递延。"""
+    from bp_api import main
+    import bp_api.otc_api as otc_api
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(otc_api.db, "get_conn", lambda: _Conn())
+    monkeypatch.setattr(otc_api.rotc, "load_calendar_view", lambda conn, s, e: weekday_cal)
+
+    routes = {getattr(r, "path", None): r for r in main.app.routes}
+    handler = routes["/api/otc/observation-dates"].endpoint
+    payload = otc_api.ObservationDatesIn(
+        start_date=date(2021, 3, 13),  # 周六 → 生效起始日 2021-03-15
+        maturity_date=date(2022, 3, 19),  # 周六 → 生效到期日 2022-03-21
+        freq_months=1,
+        lock_term_months=0,
+    )
+    body = handler(payload)
+
+    effs = [d["effective"] for d in body["dates"]]
+    assert effs[0] == "2021-04-15"
+    assert effs[-1] == "2022-03-21"
+    assert body["bus252"]["effective_start_date"] == "2021-03-15"
+    assert body["bus252"]["effective_maturity_date"] == "2022-03-21"
+    assert body["bus252"]["trading_days_total"] == weekday_cal.business_offset(
+        date(2021, 3, 15), date(2022, 3, 21)
+    )
+    assert body["dates"][0]["trading_days"] == weekday_cal.business_offset(
+        date(2021, 3, 15), date(2021, 4, 15)
+    )

@@ -195,9 +195,12 @@ def airbag_payoff(
     notional: float,
     discount: float,
     discrete: bool = True,
+    already_ki: bool = False,
 ) -> np.ndarray:
     st = paths[:, -1]
-    if discrete:
+    if already_ki:
+        touched = np.ones(paths.shape[0], dtype=bool)
+    elif discrete:
         touched = (paths[:, 1:] <= barrier).any(axis=1)
     else:
         touched = (paths.min(axis=1) <= barrier)
@@ -217,7 +220,7 @@ def barrier_payoff(
     *,
     strike: float,
     barrier: float,
-    rebate: float,                   # 货币单位(已折算名义)
+    rebate: float,                   # fixed 模式: 货币单位(已折算名义)
     parti: float,
     updown: UpDown,
     inout: InOut,
@@ -226,29 +229,121 @@ def barrier_payoff(
     notional: float,
     discount: float,
     discrete: bool = True,
+    rebate_mode: str = "fixed",
+    ko_obs_idx: "np.ndarray | None" = None,
+    ko_rebate_amounts: "np.ndarray | None" = None,
+    ko_discounts: "np.ndarray | None" = None,
+    already_touched: bool = False,
+    step_discounts: "np.ndarray | None" = None,
 ) -> np.ndarray:
-    st = paths[:, -1]
-    monitored = paths[:, 1:] if discrete else paths
-    if updown == UpDown.UP:
-        touched = (monitored >= barrier).any(axis=1) if discrete else (monitored.max(axis=1) >= barrier)
-    else:
-        touched = (monitored <= barrier).any(axis=1) if discrete else (monitored.min(axis=1) <= barrier)
+    """单边障碍期权 payoff。
 
+    - rebate_mode='fixed': 固定货币金额 rebate；敲出时按首次触碰时点折现(传入 step_discounts 时)，
+      未敲出则到期内在价值折现；
+    - rebate_mode='annualized': 对齐 autocallables-pricing/barrier_option_mc.py：
+      按 ko_obs_idx 观察敲出，敲出即付 ko_rebate_amounts[i] * ko_discounts[i]（不乘 parti）。
+    - already_touched=True 表示历史已触碰障碍(敲入/敲出由调用方结算)。
+    """
+    n = paths.shape[0]
+    st = paths[:, -1]
     if callput == CallPut.CALL:
         intrinsic = np.maximum(st - strike, 0.0)
     else:
         intrinsic = np.maximum(strike - st, 0.0)
 
-    payoff = np.zeros(paths.shape[0], dtype=float)
+    if rebate_mode == "annualized":
+        obs = (
+            ko_obs_idx
+            if ko_obs_idx is not None and len(ko_obs_idx) > 0
+            else np.arange(1, paths.shape[1], dtype=int)
+        )
+        payoff = np.zeros(n, dtype=float)
+        if inout == InOut.OUT:
+            done = np.ones(n, dtype=bool) if already_touched else np.zeros(n, dtype=bool)
+            for i, od in enumerate(obs):
+                if od <= 0 or od >= paths.shape[1]:
+                    continue
+                hit = (
+                    (paths[:, od] >= barrier)
+                    if updown == UpDown.UP
+                    else (paths[:, od] <= barrier)
+                )
+                hit_new = (~done) & hit
+                amt = (
+                    float(ko_rebate_amounts[i])
+                    if ko_rebate_amounts is not None and i < len(ko_rebate_amounts)
+                    else rebate
+                )
+                df_i = (
+                    float(ko_discounts[i])
+                    if ko_discounts is not None and i < len(ko_discounts)
+                    else discount
+                )
+                payoff[hit_new] = amt * df_i
+                done |= hit_new
+            alive = ~done
+            payoff[alive] = parti * intrinsic[alive] / s0 * notional * discount
+            return payoff
+        else:  # IN + annualized
+            touched = np.ones(n, dtype=bool) if already_touched else np.zeros(n, dtype=bool)
+            for od in obs:
+                if od <= 0 or od >= paths.shape[1]:
+                    continue
+                hit = (
+                    (paths[:, od] >= barrier)
+                    if updown == UpDown.UP
+                    else (paths[:, od] <= barrier)
+                )
+                touched |= hit
+            payoff[touched] = parti * intrinsic[touched] / s0 * notional * discount
+            amt = (
+                float(ko_rebate_amounts[-1])
+                if ko_rebate_amounts is not None and len(ko_rebate_amounts) > 0
+                else rebate
+            )
+            payoff[~touched] = amt * discount
+            return payoff
+
+    monitored = paths[:, 1:] if discrete else paths
+    if already_touched:
+        touched = np.ones(n, dtype=bool)
+    elif updown == UpDown.UP:
+        touched = (monitored >= barrier).any(axis=1) if discrete else (monitored.max(axis=1) >= barrier)
+    else:
+        touched = (monitored <= barrier).any(axis=1) if discrete else (monitored.min(axis=1) <= barrier)
+
+    disc_arr = None
+    if step_discounts is not None:
+        arr = np.asarray(step_discounts, dtype=float)
+        if arr.shape == (paths.shape[1],):
+            disc_arr = arr
+
+    payoff = np.zeros(n, dtype=float)
     if inout == InOut.OUT:
         alive = ~touched
-        payoff[alive] = parti * intrinsic[alive] / s0 * notional
-        payoff[touched] = rebate
+        if np.any(alive):
+            payoff[alive] = parti * intrinsic[alive] / s0 * notional * discount
+        if np.any(touched):
+            if disc_arr is not None:
+                if already_touched:
+                    first = np.zeros(n, dtype=int)
+                elif discrete:
+                    hitmask = (paths[:, 1:] >= barrier) if updown == UpDown.UP else (paths[:, 1:] <= barrier)
+                    first = np.argmax(hitmask, axis=1) + 1
+                else:
+                    hitmask = (paths >= barrier) if updown == UpDown.UP else (paths <= barrier)
+                    first = np.argmax(hitmask, axis=1)
+                first = np.clip(first, 0, len(disc_arr) - 1)
+                payoff[touched] = rebate * disc_arr[first[touched]]
+            else:
+                payoff[touched] = rebate * discount
     else:  # IN
-        alive = touched
-        payoff[alive] = parti * intrinsic[alive] / s0 * notional
-        payoff[~touched] = rebate
-    return payoff * discount
+        untouched = ~touched
+        if np.any(touched):
+            payoff[touched] = parti * intrinsic[touched] / s0 * notional * discount
+        if np.any(untouched):
+            payoff[untouched] = rebate * discount
+    return payoff
 
 
 # ---------------------------------------------------------------------------
@@ -371,10 +466,11 @@ def airbag_analytic(
     pdi = barrier_analytic(s=s, strike=strike, barrier=barrier, rebate=0.0,
                            updown=UpDown.DOWN, inout=InOut.IN, callput=CallPut.PUT,
                            r=r, q=q, vol=vol, t=t)
-    # 金标（镒链 202104130944 / QuantLib AnalyticBarrierEngine）：
-    #   气囊 = 敲入参与率 × (下入看涨 − 下入看跌) + 参与率 × 下出看涨
-    # 即 cdi/pdi 的系数统一为 knockin_parti（reset_call_parti 仅用于 MC payoff 兼容）。
-    return float(knockin_parti * (cdi - pdi) + call_parti * cdo)
+    # 对齐 MC/QuantLib：reset_call_parti == knockin_parti 时退化为 knockin_parti*(cdi-pdi)+call_parti*cdo，
+    # 不相等时精确拆分为 reset_call_parti*cdi - knockin_parti*pdi + call_parti*cdo。
+    if abs(reset_call_parti - knockin_parti) <= 1e-12:
+        return float(knockin_parti * (cdi - pdi) + call_parti * cdo)
+    return float(reset_call_parti * cdi - knockin_parti * pdi + call_parti * cdo)
 
 
 # ---------------------------------------------------------------------------
@@ -465,30 +561,29 @@ def barrier_quad(
     else:
         terminal = np.maximum(strike - spots, 0.0)
 
-    # 终端障碍条件
     if updown == UpDown.UP:
         touched = spots >= barrier
     else:
         touched = spots <= barrier
-    if inout == InOut.OUT:
-        v = np.where(touched, rebate, terminal)
-    else:
-        v = np.where(touched, terminal, rebate)
 
     disc = np.exp(-r * dt)
-    for _ in range(n_steps - 1, -1, -1):
-        T = _transition_matrix(ln_s, dt, r, q, vol)
-        v = disc * (T.T @ v)
-        spots = np.exp(ln_s)
-        if updown == UpDown.UP:
-            touched = spots >= barrier
-        else:
-            touched = spots <= barrier
-        # rebate 为触碰时点即期支付 (已在本步 continuation 贴现之外写入, 避免双重贴现)
-        if inout == InOut.OUT:
+    T = _transition_matrix(ln_s, dt, r, q, vol)
+    TT = T.T
+
+    if inout == InOut.OUT:
+        v = np.where(touched, rebate, terminal)
+        for _ in range(n_steps - 1, -1, -1):
+            v = disc * (TT @ v)
+            # rebate 为触碰时点即期支付 (已在本步 continuation 贴现之外写入, 避免双重贴现)
             v = np.where(touched, rebate, v)
-        else:
-            v = np.where(~touched, rebate, v)
+    else:
+        # 敲入期权: 触碰障碍后转化为欧式期权 v_vanilla, 未触碰则保留继续价值 v (到期未触碰付 rebate)
+        v_vanilla = terminal.copy()
+        v = np.where(touched, v_vanilla, rebate)
+        for _ in range(n_steps - 1, -1, -1):
+            v_vanilla = disc * (TT @ v_vanilla)
+            v = disc * (TT @ v)
+            v = np.where(touched, v_vanilla, v)
 
     # 初始 spot 处的价值 (插值)
     ln_spot = np.log(s)
@@ -526,7 +621,8 @@ def airbag_quad(
         updown=UpDown.DOWN, inout=InOut.IN, callput=CallPut.PUT,
         r=r, q=q, vol=vol, t=t, n_steps=n_steps, n_points=n_points,
     )
-    # 金标（镒链 202104130944 / QuantLib AnalyticBarrierEngine）：
-    #   气囊 = 敲入参与率 × (下入看涨 − 下入看跌) + 参与率 × 下出看涨
-    # 即 cdi/pdi 的系数统一为 knockin_parti（reset_call_parti 仅用于 MC payoff 兼容）。
-    return float(knockin_parti * (cdi - pdi) + call_parti * cdo)
+    # 对齐 MC/QuantLib：reset_call_parti == knockin_parti 时退化为 knockin_parti*(cdi-pdi)+call_parti*cdo，
+    # 不相等时精确拆分为 reset_call_parti*cdi - knockin_parti*pdi + call_parti*cdo。
+    if abs(reset_call_parti - knockin_parti) <= 1e-12:
+        return float(knockin_parti * (cdi - pdi) + call_parti * cdo)
+    return float(reset_call_parti * cdi - knockin_parti * pdi + call_parti * cdo)

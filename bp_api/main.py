@@ -25,6 +25,7 @@ from . import (
     cache,
     crypto_futures as crypto_futures_api,
     db,
+    internal_guard,
     portfolio_service,
     repositories as repo,
     tasking,
@@ -128,6 +129,7 @@ from . import admin_tasks
 from . import data_health
 from . import market_extra
 from . import market_last
+from . import market_risk
 from . import freshness
 
 app = FastAPI(title="Balanced Portfolio API", version="1.0.0", lifespan=lifespan)
@@ -140,6 +142,7 @@ assets_unified.register_routes(app)
 _public_api.register_routes(app)
 market_last.register_routes(app)
 market_extra.register_routes(app)
+market_risk.register_routes(app)
 data_health.register_routes(app)
 admin_tasks.register_routes(app)
 _stocks.register_routes(app)
@@ -161,12 +164,30 @@ if os.getenv("BP_MCP_ENABLED", "false").lower() in ("1", "true", "yes"):
     agent_auth.register_routes(app)
 
 
+def _sanitize_cors_origins(origins: list[str]) -> list[str]:
+    """过滤通配符与非法来源：`*` 与 credentials 不可组合
+    （Starlette 在 allow_all_origins=True 且 allow_credentials=True 时会回显任意 Origin 并携带凭证）。"""
+    clean: list[str] = []
+    for raw in origins:
+        origin = (raw or "").strip()
+        if not origin or "*" in origin:
+            continue
+        if not (origin.startswith("http://") or origin.startswith("https://")):
+            continue
+        clean.append(origin)
+    return clean
+
+
+# 生产只经 Next 同源网关访问 FastAPI（回环端口），不依赖 CORS；默认仅本地开发
+# localhost:3000/127.0.0.1:3000。仅当 BP_CORS_ORIGINS 显式配置合法来源时才允许并开启凭证；
+# 配置中的 "*" 会被丢弃，杜绝 "*" + credentials 的不安全组合。
+_CORS_ORIGINS = _sanitize_cors_origins(settings.cors_origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins or ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=bool(_CORS_ORIGINS),
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Internal-Secret"],
 )
 # 大数据量只读端点（/api/v1/valuation/indices 等）启用 gzip，降低 510KB 传输至 ~1/5
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -200,6 +221,9 @@ async def log_public_api_requests(request: Request, call_next):
         except Exception:  # noqa: BLE001 - 审计失败绝不阻断响应
             pass
     return response
+
+
+internal_guard.register_internal_guard(app)
 
 
 @app.get("/api/health")

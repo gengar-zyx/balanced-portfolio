@@ -95,7 +95,14 @@ def run_backtest_background(portfolio_id: int, settings: ApiSettings, task_id: s
                 if not tasking.claim_compute_task(conn, task_id, "后台回测开始"):
                     return
                 conn.commit()
-            notification_id = repo.run_and_save(conn, portfolio_id, settings, task_id=task_id)
+            default_rf = repo.get_default_risk_free_rate(conn)
+            notification_id = repo.run_and_save(
+                conn,
+                portfolio_id,
+                settings,
+                task_id=task_id,
+                default_risk_free=default_rf,
+            )
             if task_id:
                 tasking.mark_success(conn, task_id, {"portfolio_id": portfolio_id})
                 conn.commit()

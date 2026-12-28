@@ -479,7 +479,8 @@ def test_coverage_threshold_is_per_dataset_not_blanket_99pct() -> None:
     assert _coverage_item("fund_nav", 0.90)["status"] == "ok"
     assert _coverage_item("etf", 0.96)["status"] == "ok"
     assert _coverage_item("etf", 0.959)["status"] == "lagging"
-    assert _coverage_item("hk_stock", 0.966)["status"] == "lagging"
+    assert _coverage_item("hk_stock", 0.96)["status"] == "ok"
+    assert _coverage_item("hk_stock", 0.959)["status"] == "lagging"
     assert _coverage_item("a_stock", 0.99)["status"] == "lagging"
     assert _coverage_item("a_stock", 0.995)["status"] == "ok"
     # 指数类别没有 registry 条目：保持 0.99
@@ -608,3 +609,89 @@ def test_clean_pool_freshness_separates_backtest_pool_from_v3_datasets(monkeypat
             "lag_trading_days": 1,
         }
     ]
+def test_record_freshness_allow_rewind_for_future_date_correction() -> None:
+    """存量 as_of 是未来日期（开盘前误写）时，允许被源表真实日期纠正。"""
+    today = dt.date.today()
+    conn = FakeConn(table=True, as_of=today + dt.timedelta(days=1))
+    assert (
+        freshness.record_freshness(
+            conn, "index_valuation", today, allow_rewind=True
+        )
+        is True
+    )
+    insert = [item for item in conn.statements if "INSERT INTO bp_data_freshness" in item[0]]
+    assert insert[-1][1][2] == today
+
+
+def test_sync_derived_freshness_rewinds_only_future_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict] = []
+    today = dt.date.today()
+
+    monkeypatch.setattr(
+        freshness,
+        "derive_as_of",
+        lambda conn: {"index_valuation": today, "mvi": today},
+    )
+    monkeypatch.setattr(
+        freshness,
+        "load_stored_rows",
+        lambda conn: {
+            "index_valuation": {"as_of": today + dt.timedelta(days=1)},
+            "mvi": {"as_of": today - dt.timedelta(days=1)},
+        },
+    )
+    monkeypatch.setattr(
+        freshness,
+        "record_freshness",
+        lambda conn, key, value, **kw: captured.append({"key": key, **kw}) or True,
+    )
+    freshness.sync_derived_freshness(SimpleNamespace(), ("index_valuation", "mvi"))
+    by_key = {item["key"]: item for item in captured}
+    assert by_key["index_valuation"]["allow_rewind"] is True
+    assert by_key["mvi"]["allow_rewind"] is False
+
+def test_coverage_note_hk_mentions_suspended() -> None:
+    note = freshness._coverage_note(
+        freshness._SPEC_BY_KEY["hk_stock"],
+        {"covered": 2591, "total": 2713, "ratio": 0.955},
+    )
+    assert "长期停牌" in note
+
+
+def test_expected_trade_date_hk_stock_skips_hk_holiday() -> None:
+    """港股圣诞休市（A 股 12-25 交易）：hk_stock 应到日回退到 12-24，其他数据集仍 12-25。"""
+    days = [dt.date(2026, 12, 23), dt.date(2026, 12, 24), dt.date(2026, 12, 25), dt.date(2026, 12, 28)]
+    hk = freshness._SPEC_BY_KEY["hk_stock"]
+    stock = freshness._SPEC_BY_KEY["a_stock"]
+    sunday = dt.datetime(2026, 12, 27, 17, 0, tzinfo=CN)
+    assert freshness.expected_trade_date(stock, sunday, days) == dt.date(2026, 12, 25)
+    assert freshness.expected_trade_date(hk, sunday, days) == dt.date(2026, 12, 24)
+    # 周一 12-28 16:15（港股确认后）：应到 12-28
+    after_close = dt.datetime(2026, 12, 28, 16, 30, tzinfo=CN)
+    assert freshness.expected_trade_date(hk, after_close, days) == dt.date(2026, 12, 28)
+    # 周一 12-28 10:00（港股确认前）：前一港股交易日 = 12-24（12-25 为港股假期）
+    before_close = dt.datetime(2026, 12, 28, 10, 0, tzinfo=CN)
+    assert freshness.expected_trade_date(hk, before_close, days) == dt.date(2026, 12, 24)
+    # 非港股数据集不受港股假期影响
+    assert freshness.expected_trade_date(stock, before_close, days) == dt.date(2026, 12, 25)
+
+
+def test_expected_trade_date_hk_uses_hk_calendar_when_cn_closed() -> None:
+    """国庆期间 A 股休市（10-01~10-07）而港股 10-02/10-05/10-06/10-07 开市：港股应到日按港股日历。"""
+    hk = freshness._SPEC_BY_KEY["hk_stock"]
+    cn = freshness._SPEC_BY_KEY["a_stock"]
+    # CN 交易日历列表里没有 10-02（休市）
+    cn_days = [dt.date(2026, 9, 28), dt.date(2026, 9, 29), dt.date(2026, 9, 30), dt.date(2026, 10, 8)]
+    now = dt.datetime(2026, 10, 5, 17, 0, tzinfo=CN)  # 港股开市、A 股休市
+    assert freshness.expected_trade_date(hk, now, cn_days) == dt.date(2026, 10, 5)
+    assert freshness.expected_trade_date(cn, now, cn_days) == dt.date(2026, 9, 30)
+
+
+def test_hk_lag_counts_hk_trading_days_not_cn(tmp_path=None) -> None:
+    """12-24(as_of) → 12-28(expected)：港股只算 1 个交易日（12-25 圣诞休市），不是 2 个。"""
+    from bp_api import freshness as fr
+
+    days = fr._hk_trading_days_range(dt.date(2026, 12, 1), dt.date(2026, 12, 31))
+    state = fr.classify_status(dt.date(2026, 12, 24), dt.date(2026, 12, 28), days)
+    assert state["lag_trading_days"] == 1
+    assert state["status"] == "lagging"

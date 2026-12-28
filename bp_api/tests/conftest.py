@@ -10,6 +10,8 @@ import pytest
 
 
 os.environ["BP_JWT_SECRET"] = "balanced-portfolio-test-jwt-secret"
+# 避免本地 .env 中的单用户免登录模式污染需要鉴权/初始密码校验的回归测试。
+os.environ["BP_SINGLE_USER_MODE"] = "false"
 
 
 @pytest.fixture

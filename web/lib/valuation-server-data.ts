@@ -10,7 +10,7 @@
  * 任一数据源失败都只影响对应区块（返回空值/降级标记），页面其余部分照常渲染。
  */
 
-import { mapIndexRow, mapMvi, mapValuationHistory } from "./valuation-api-map";
+import { mapIndexRow, mapValuationHistory } from "./valuation-api-map";
 import {
   getCachedValuationHistory,
   getCachedValuationIndices,
@@ -18,13 +18,11 @@ import {
 } from "./cached-data";
 import {
   DEFAULT_BAND_INDEX,
-  MVI_PATH,
-  VALUATION_SNAPSHOT_PATH,
   deriveProxyCards,
   mapIndexSnapshot,
   mapMviPayload,
 } from "./valuation-snapshot";
-import { apiBase } from "./session-server";
+import { apiBase, internalHeaders } from "./session-server";
 import type {
   BroadProxyCard,
   IndexQuoteRow,
@@ -48,6 +46,7 @@ async function serverJson(path: string): Promise<unknown | null> {
     const response = await fetch(apiBase() + path, {
       signal: AbortSignal.timeout(SERVER_TIMEOUT_MS),
       cache: "no-store",
+      headers: internalHeaders(),
     });
     if (!response.ok) return null;
     return await response.json();
@@ -56,12 +55,16 @@ async function serverJson(path: string): Promise<unknown | null> {
   }
 }
 
+export type MviServerStatus = "ok" | "unpublished" | "unavailable";
+
 export interface ValuationHomeData {
   rows: IndexQuoteRow[];
   proxies: BroadProxyCard[];
   /** 默认指数 × 4 指标的历史序列（首屏指标切换零请求）。 */
   histories: Partial<Record<ValuationMetric, ValuationHistory>>;
   mvi: MviInfo | null;
+  /** 区分「读取失败/不可用」与「已发布视图为空（未通过门禁）」：前者不得误报为未通过检验。 */
+  mviStatus: MviServerStatus;
   /** 降级/失败标记（仅用于日志；UI 不伪造数据）。 */
   degraded: string[];
 }
@@ -73,7 +76,9 @@ async function loadSnapshot(
 ): Promise<IndexQuoteRow[]> {
   // v1 快照默认返回全部跟踪指数（不传 limit）；旧接口降级时才需要 limit=1000 分页参数。
   const params = new URLSearchParams({ window });
-  const v1 = await serverJson(`${VALUATION_SNAPSHOT_PATH}?${params.toString()}`);
+  // 页面在 Next 服务端取数，直接走受内网密钥保护的 Python 只读快照；
+  // 浏览器侧的对应端点是 /api/bff/valuation/snapshot。
+  const v1 = await serverJson(`/api/valuation/snapshot?${params.toString()}`);
   const snapshot = mapIndexSnapshot(v1, "v1");
   if (snapshot) return snapshot.rows;
   degraded.push("snapshot_v1_unavailable");
@@ -129,24 +134,39 @@ async function loadProxies(
   return [];
 }
 
-async function loadMvi(degraded: string[]): Promise<MviInfo | null> {
-  const payload = await serverJson(`${MVI_PATH}?range=5y`);
-  const parsed = mapMviPayload(payload);
-  if (parsed?.latest) return parsed;
-  degraded.push("mvi_v1_unavailable");
-
-  try {
-    const overview = await getCachedValuationOverview("5y");
-    const legacy = mapMvi(overview.meta?.mvi);
-    if (legacy?.latest) {
-      degraded.push("mvi_legacy");
-      return legacy;
-    }
-  } catch {
-    // 保留空态
+function classifyMviPayload(payload: unknown): "ok" | "unpublished" | "unavailable" {
+  if (!payload || typeof payload !== "object") return "unavailable";
+  const data = (payload as { data?: unknown }).data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return "unavailable";
+  const body = data as Record<string, unknown>;
+  if (
+    body.latest === null &&
+    Array.isArray(body.history) &&
+    body.history.length === 0 &&
+    body.validation === null
+  ) {
+    return "unpublished";
   }
-  degraded.push("mvi_missing");
-  return null;
+  return "ok";
+}
+
+async function loadMvi(
+  degraded: string[],
+): Promise<{ mvi: MviInfo | null; status: MviServerStatus }> {
+  // 未通过样本外检验的 MVI 在 Python 端已折叠为空，旧周频表不作降级。
+  const payload = await serverJson("/api/valuation/published-mvi?range=5y");
+  if (payload == null) {
+    degraded.push("mvi_unavailable");
+    return { mvi: null, status: "unavailable" };
+  }
+  const parsed = mapMviPayload(payload);
+  if (parsed?.latest) return { mvi: parsed, status: "ok" };
+  if (classifyMviPayload(payload) === "unpublished") {
+    degraded.push("mvi_missing");
+    return { mvi: null, status: "unpublished" };
+  }
+  degraded.push("mvi_unavailable");
+  return { mvi: null, status: "unavailable" };
 }
 
 async function loadHistories(
@@ -178,10 +198,17 @@ export async function getValuationHomeData(options: {
 }): Promise<ValuationHomeData> {
   const degraded: string[] = [];
   const rows = await loadSnapshot(options.window, options.metric, degraded);
-  const [proxies, mvi, histories] = await Promise.all([
+  const [proxies, mviResult, histories] = await Promise.all([
     loadProxies(rows, options.window, degraded),
     loadMvi(degraded),
     loadHistories(options.window, degraded),
   ]);
-  return { rows, proxies, histories, mvi, degraded };
+  return {
+    rows,
+    proxies,
+    histories,
+    mvi: mviResult.mvi,
+    mviStatus: mviResult.status,
+    degraded,
+  };
 }

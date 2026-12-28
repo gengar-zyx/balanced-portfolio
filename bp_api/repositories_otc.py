@@ -18,13 +18,44 @@ from psycopg.types.json import Json
 from . import cache
 from .quant.otc.calendar import TradingCalendarView
 from .quant.otc.holidays import is_estimated_cn_holiday
+from bp_ingest.holidays_cn import (
+    CN_HOLIDAYS_BY_YEAR,
+    HOLIDAY_2027_SOURCE,
+    is_cn_trading_day,
+    iter_cn_trading_days,
+)
 
 logger = logging.getLogger(__name__)
 
 MARKET = "CN"
-CALENDAR_FLOOR = date(2019, 1, 1)      # 历史下界(覆盖存续簿记回看)
+# 2018 沪深交易所工作日休市日（国办发明电〔2017〕12号 / 交易所休市安排；仅列工作日）
+_CN_2018_WEEKDAY_HOLIDAYS = frozenset(date.fromisoformat(s) for s in (
+    "2018-01-01",
+    "2018-02-15", "2018-02-16", "2018-02-19", "2018-02-20", "2018-02-21",
+    "2018-04-05", "2018-04-06",
+    "2018-04-30", "2018-05-01",
+    "2018-06-18",
+    "2018-09-24",
+    "2018-10-01", "2018-10-02", "2018-10-03", "2018-10-04", "2018-10-05",
+    "2018-12-31",
+))
+HOLIDAY_2018_SOURCE = "国办发明电〔2017〕12号（沪深交易所2018年休市安排）"
+CALENDAR_FLOOR = date(2018, 1, 1)      # 历史下界(覆盖存续簿记回看，含2018金标)
 CALENDAR_YEARS_AHEAD = 2               # 未来外推年数
 _OTC_DEAL_RESULT_TTL = 86400           # Redis 单簿记 last_result 缓存 24h
+
+
+def _verified_cn_holidays(year: int) -> Optional[frozenset[date]]:
+    if year == 2018:
+        return _CN_2018_WEEKDAY_HOLIDAYS
+    return CN_HOLIDAYS_BY_YEAR.get(year)
+
+
+def _is_verified_trading_day(d: date) -> Optional[bool]:
+    holidays = _verified_cn_holidays(d.year)
+    if holidays is None:
+        return None
+    return d.isoweekday() <= 5 and d not in holidays
 
 
 def _deal_result_cache_key(deal_id: int) -> str:
@@ -48,48 +79,51 @@ def _json_safe(obj):
 
 
 # ---------------------------------------------------------------------------
-# 交易日历
+# 交易日历（基于静态官方节假日清单 + DB bp_trading_calendar，零 akshare）
 # ---------------------------------------------------------------------------
-def _load_akshare_trading_days() -> list[date]:
-    import akshare as ak
-
-    df = ak.tool_trade_date_hist_sina()
-    col = df.columns[0]
-    days: list[date] = []
-    for v in df[col].tolist():
-        if isinstance(v, datetime):
-            days.append(v.date())
-        elif isinstance(v, date):
-            days.append(v)
-        else:
-            try:
-                days.append(date.fromisoformat(str(v)[:10]))
-            except ValueError:
-                continue
-    return sorted(set(days))
+def _static_cn_trading_days(start: date = CALENDAR_FLOOR, end: Optional[date] = None) -> list[date]:
+    """返回已知官方清单年份内的交易日列表（2018-2027，含 2018 与 2027 国办发明电安排）。"""
+    max_year = max(CN_HOLIDAYS_BY_YEAR)
+    ceil = min(end, date(max_year, 12, 31)) if end is not None else date(max_year, 12, 31)
+    if ceil < start:
+        return []
+    out: list[date] = []
+    d = start
+    while d <= ceil:
+        verified = _is_verified_trading_day(d)
+        if verified is True:
+            out.append(d)
+        elif verified is None and d.weekday() < 5 and not is_estimated_cn_holiday(d):
+            out.append(d)
+        d += timedelta(days=1)
+    return out
 
 
 def refresh_trading_calendar(conn: psycopg.Connection, years_ahead: int = CALENDAR_YEARS_AHEAD) -> dict:
-    """从 akshare 拉官方交易日 + 去周末外推补足未来, upsert 到 bp_trading_calendar。
+    """使用官方节假日清单（2018-2027）+ 预估节假日外推补足未来，upsert 到 bp_trading_calendar。
 
-    不覆盖 confidence='custom' 的行(用户手工调整优先)。
+    不覆盖 confidence='custom' 的行（用户手工调整优先）。
     """
-    official = _load_akshare_trading_days()
-    if not official:
-        raise RuntimeError("akshare 未返回交易日历")
-    official_set = set(official)
-    official_max = max(official)
-    ceil = date.today() + timedelta(days=365 * years_ahead + 5)
+    max_official_year = max(CN_HOLIDAYS_BY_YEAR)
+    official_max = date(max_official_year, 12, 31)
+    ceil = max(official_max, date.today() + timedelta(days=365 * years_ahead + 5))
 
     rows: list[tuple] = []
     d = CALENDAR_FLOOR
     n_official = n_estimated = 0
     while d <= ceil:
-        if d in official_set:
-            rows.append((MARKET, d, True, "official", None))
-            n_official += 1
-        elif d <= official_max:
-            rows.append((MARKET, d, False, "official", None))
+        verified = _verified_cn_holidays(d.year)
+        if verified is not None:
+            is_tr = d.isoweekday() <= 5 and d not in verified
+            if d.year == 2018:
+                note = HOLIDAY_2018_SOURCE
+            elif d.year == 2027:
+                note = HOLIDAY_2027_SOURCE
+            else:
+                note = None
+            rows.append((MARKET, d, is_tr, "official", note))
+            if is_tr:
+                n_official += 1
         else:
             is_tr = d.weekday() < 5 and not is_estimated_cn_holiday(d)
             rows.append((MARKET, d, is_tr, "estimated", None))
@@ -134,12 +168,21 @@ def get_calendar(conn: psycopg.Connection, dfrom: date, dto: date) -> list[dict]
     ensure_calendar(conn)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT cal_date, is_trading, confidence FROM bp_trading_calendar
+            """SELECT cal_date, is_trading, confidence, note FROM bp_trading_calendar
                WHERE market=%s AND cal_date BETWEEN %s AND %s ORDER BY cal_date""",
             (MARKET, dfrom, dto),
         )
         rows = cur.fetchall()
-    return [{"date": r[0].isoformat(), "is_trading": bool(r[1]), "confidence": r[2]} for r in rows]
+    return [
+        {
+            "date": r[0].isoformat(),
+            "is_trading": bool(r[1]),
+            "confidence": r[2],
+            # 官方公告来源 / 备注（如 2027 年国办发明电来源链接）；estimated 表示尚未公布
+            "note": r[3] if len(r) > 3 else None,
+        }
+        for r in rows
+    ]
 
 
 def load_calendar_view(
@@ -147,34 +190,74 @@ def load_calendar_view(
 ) -> TradingCalendarView:
     """构建 [start-buffer, end+buffer] 内交易日的视图, 供定价引擎使用。
 
-    DB 为空则退化到 akshare, 再退化到工作日。
+    修复：DB 中只有部分年份/部分日期时，不再把缺失日期当作休市；
+    逐日按「DB 行(优先 official/custom) > 可核验官方清单(2018–2027) > 明确 estimated 估算」补齐。
+    未知年份不冒充 official，也不因未知而把工作日判为休市。
     """
-    lo = min(start, CALENDAR_FLOOR) - timedelta(days=5)
-    hi = end + timedelta(days=5)
+    # 缓冲覆盖最长官方休市（春节/国庆可达 9–11 个自然日）加上到期日 following 递延与 T+1 支付日。
+    lo = start - timedelta(days=21)
+    hi = end + timedelta(days=21)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT cal_date FROM bp_trading_calendar
-               WHERE market=%s AND is_trading AND cal_date BETWEEN %s AND %s ORDER BY cal_date""",
+            """SELECT cal_date, is_trading, confidence FROM bp_trading_calendar
+               WHERE market=%s AND cal_date BETWEEN %s AND %s ORDER BY cal_date""",
             (MARKET, lo, hi),
         )
-        days = [r[0] for r in cur.fetchall()]
-    if days:
-        return TradingCalendarView(days)
-    # fallback 1: akshare
-    try:
-        aks = [d for d in _load_akshare_trading_days() if lo <= d <= hi]
-        if aks:
-            return TradingCalendarView(aks)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("load_calendar_view akshare 回退失败: %s", exc)
-    # fallback 2: 工作日
-    gen = []
+        rows = cur.fetchall()
+    db_map: dict[date, tuple[bool, str]] = {}
+    for r in rows:
+        db_map[r[0]] = (bool(r[1]), str(r[2] or "unknown"))
+    days: list[date] = []
+    sources: set[str] = set()
+    core_sources: set[str] = set()
+    filled = 0
     d = lo
     while d <= hi:
-        if d.weekday() < 5:
-            gen.append(d)
+        verified = _is_verified_trading_day(d)
+        info = db_map.get(d)
+        if info is not None:
+            is_tr, conf = info
+            if verified is not None and conf not in ("official", "custom"):
+                # DB 的 estimated/unknown 不能覆盖可核验官方安排
+                is_tr = verified
+                conf = "official_static"
+            if is_tr:
+                days.append(d)
+            sources.add(conf)
+            if start <= d <= end:
+                core_sources.add(conf)
+        elif verified is not None:
+            if verified:
+                days.append(d)
+            sources.add("official_static")
+            if start <= d <= end:
+                core_sources.add("official_static")
+            filled += 1
+        else:
+            # 未核验年份且 DB 缺失：明确标注 estimated；工作日不因未知而休市
+            is_tr = d.weekday() < 5 and not is_estimated_cn_holiday(d)
+            if is_tr:
+                days.append(d)
+            sources.add("estimated")
+            if start <= d <= end:
+                core_sources.add("estimated")
+            filled += 1
         d += timedelta(days=1)
-    return TradingCalendarView(gen)
+    view = TradingCalendarView(days)
+    official_sources = {"official", "official_static", "custom"}
+    basis = core_sources or sources
+    if basis and basis <= official_sources:
+        view.calendar_confidence = "official"
+    elif "official" in basis or "official_static" in basis:
+        view.calendar_confidence = "mixed"
+    elif basis == {"unknown"}:
+        view.calendar_confidence = "unknown"
+    else:
+        view.calendar_confidence = "estimated"
+    view.calendar_sources = sorted(sources)
+    view.calendar_filled_days = filled
+    view.calendar_db_rows = len(db_map)
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -286,20 +369,37 @@ def realized_vol_estimate(
 
 
 # ---------------------------------------------------------------------------
-# 簿记 CRUD
+# 簿记 CRUD（静态 SQL，禁止 f-string 拼接）
 # ---------------------------------------------------------------------------
-_DEAL_COLS = (
-    "deal_id, name, product_type, engine, underlying_symbol, underlying_source, terms, "
-    "is_example, owner_user_id, last_price, last_present_notional, last_greeks, last_status, last_valued_at, "
-    "last_result, created_at, updated_at"
-)
-_DEAL_COLS_D = (
-    "d.deal_id, d.name, d.product_type, d.engine, d.underlying_symbol, d.underlying_source, d.terms, "
+_SQL_LIST_DEALS_ADMIN = (
+    "SELECT d.deal_id, d.name, d.product_type, d.engine, d.underlying_symbol, d.underlying_source, d.terms, "
     "d.is_example, d.owner_user_id, d.last_price, d.last_present_notional, d.last_greeks, d.last_status, "
-    "d.last_valued_at, d.last_result, d.created_at, d.updated_at"
-)
-_DEAL_ORDER_CLAUSE = (
+    "d.last_valued_at, d.last_result, d.created_at, d.updated_at "
+    "FROM bp_otc_deal d "
+    "LEFT JOIN bp_user_otc_deal_order o ON o.deal_id = d.deal_id AND o.user_id = %s "
     "ORDER BY d.is_example DESC, COALESCE(o.display_order, 2147483647) ASC, d.deal_id DESC"
+)
+_SQL_LIST_DEALS_USER = (
+    "SELECT d.deal_id, d.name, d.product_type, d.engine, d.underlying_symbol, d.underlying_source, d.terms, "
+    "d.is_example, d.owner_user_id, d.last_price, d.last_present_notional, d.last_greeks, d.last_status, "
+    "d.last_valued_at, d.last_result, d.created_at, d.updated_at "
+    "FROM bp_otc_deal d "
+    "LEFT JOIN bp_user_otc_deal_order o ON o.deal_id = d.deal_id AND o.user_id = %s "
+    "WHERE d.is_example = TRUE OR d.owner_user_id = %s "
+    "ORDER BY d.is_example DESC, COALESCE(o.display_order, 2147483647) ASC, d.deal_id DESC"
+)
+_SQL_LIST_DEALS_ANON = (
+    "SELECT deal_id, name, product_type, engine, underlying_symbol, underlying_source, terms, "
+    "is_example, owner_user_id, last_price, last_present_notional, last_greeks, last_status, last_valued_at, "
+    "last_result, created_at, updated_at "
+    "FROM bp_otc_deal WHERE is_example = TRUE "
+    "ORDER BY is_example DESC, deal_id DESC"
+)
+_SQL_GET_DEAL = (
+    "SELECT deal_id, name, product_type, engine, underlying_symbol, underlying_source, terms, "
+    "is_example, owner_user_id, last_price, last_present_notional, last_greeks, last_status, last_valued_at, "
+    "last_result, created_at, updated_at "
+    "FROM bp_otc_deal WHERE deal_id = %s"
 )
 
 
@@ -321,29 +421,11 @@ def _row_to_deal(row) -> dict:
 def list_otc_deals(conn: psycopg.Connection, user_id: Optional[int], is_admin: bool) -> list[dict]:
     with conn.cursor() as cur:
         if is_admin and user_id is not None:
-            cur.execute(
-                f"""SELECT {_DEAL_COLS_D}
-                    FROM bp_otc_deal d
-                    LEFT JOIN bp_user_otc_deal_order o
-                      ON o.deal_id = d.deal_id AND o.user_id = %s
-                    {_DEAL_ORDER_CLAUSE}""",
-                (user_id,),
-            )
+            cur.execute(_SQL_LIST_DEALS_ADMIN, (user_id,))
         elif user_id is not None:
-            cur.execute(
-                f"""SELECT {_DEAL_COLS_D}
-                    FROM bp_otc_deal d
-                    LEFT JOIN bp_user_otc_deal_order o
-                      ON o.deal_id = d.deal_id AND o.user_id = %s
-                    WHERE d.is_example = TRUE OR d.owner_user_id = %s
-                    {_DEAL_ORDER_CLAUSE}""",
-                (user_id, user_id),
-            )
+            cur.execute(_SQL_LIST_DEALS_USER, (user_id, user_id))
         else:
-            cur.execute(
-                f"SELECT {_DEAL_COLS} FROM bp_otc_deal WHERE is_example = TRUE "
-                "ORDER BY is_example DESC, deal_id DESC"
-            )
+            cur.execute(_SQL_LIST_DEALS_ANON)
         return [_row_to_deal(r) for r in cur.fetchall()]
 
 
@@ -373,7 +455,7 @@ def reorder_otc_deals(conn: psycopg.Connection, user_id: int, ordered_ids: list[
 
 def get_otc_deal(conn: psycopg.Connection, deal_id: int) -> Optional[dict]:
     with conn.cursor() as cur:
-        cur.execute(f"SELECT {_DEAL_COLS} FROM bp_otc_deal WHERE deal_id=%s", (deal_id,))
+        cur.execute(_SQL_GET_DEAL, (deal_id,))
         row = cur.fetchone()
     if not row:
         return None
@@ -501,6 +583,25 @@ def spot_on_date(
     }
 
 
+_SQL_LATEST_CLOSES_ALL = (
+    "SELECT DISTINCT ON (q.symbol, q.source) "
+    "q.symbol, q.source, q.trade_date, q.close "
+    "FROM bp_quote_clean q "
+    "JOIN unnest(%s::text[], %s::text[]) AS k(symbol, source) "
+    "  ON k.symbol = q.symbol AND k.source = q.source "
+    "ORDER BY q.symbol, q.source, q.trade_date DESC"
+)
+_SQL_LATEST_CLOSES_ON_DATE = (
+    "SELECT DISTINCT ON (q.symbol, q.source) "
+    "q.symbol, q.source, q.trade_date, q.close "
+    "FROM bp_quote_clean q "
+    "JOIN unnest(%s::text[], %s::text[]) AS k(symbol, source) "
+    "  ON k.symbol = q.symbol AND k.source = q.source "
+    "WHERE q.trade_date <= %s "
+    "ORDER BY q.symbol, q.source, q.trade_date DESC"
+)
+
+
 def latest_closes(
     conn: psycopg.Connection,
     keys: list[tuple[str, str]],
@@ -509,8 +610,8 @@ def latest_closes(
     """批量取 (symbol, source) 在 on_date(含)之前最近交易日的清洗收盘价。
 
     返回与 `keys` **等长且顺序一致**的列表, 缺失项为 None —— 调用方可直接按位对应。
-    单条 SQL: VALUES 列表 JOIN bp_quote_clean + DISTINCT ON 取每标的最新一行,
-    避免 N 次往返。
+    单条静态 SQL: unnest JOIN bp_quote_clean + DISTINCT ON 取每标的最新一行,
+    避免 N 次往返与动态 SQL 拼接。
     """
     if not keys:
         return []
@@ -519,25 +620,14 @@ def latest_closes(
     if not pairs:
         return [None] * len(keys)
 
-    placeholders = ", ".join(["(%s, %s)"] * len(pairs))
-    params: list = []
-    for s, src in pairs:
-        params.extend([s, src])
-
-    q = (
-        "SELECT DISTINCT ON (q.symbol, q.source) "
-        "q.symbol, q.source, q.trade_date, q.close "
-        "FROM bp_quote_clean q "
-        f"JOIN (VALUES {placeholders}) AS k(symbol, source) "
-        "  ON k.symbol = q.symbol AND k.source = q.source "
-    )
-    if on_date is not None:
-        q += "WHERE q.trade_date <= %s "
-        params.append(on_date)
-    q += "ORDER BY q.symbol, q.source, q.trade_date DESC"
+    symbols = [s for s, _ in pairs]
+    sources = [src for _, src in pairs]
 
     with conn.cursor() as cur:
-        cur.execute(q, tuple(params))
+        if on_date is not None:
+            cur.execute(_SQL_LATEST_CLOSES_ON_DATE, (symbols, sources, on_date))
+        else:
+            cur.execute(_SQL_LATEST_CLOSES_ALL, (symbols, sources))
         rows = cur.fetchall()
 
     found: dict[tuple[str, str], dict] = {}

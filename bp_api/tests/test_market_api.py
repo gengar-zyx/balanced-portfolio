@@ -154,16 +154,14 @@ def test_market_last_requires_token(monkeypatch):
     assert resp.json()["error"]["code"] == "unauthorized"
 
 
-def test_market_last_qfq_retired(last_client):
+def test_market_last_rejects_unknown_adjust(last_client):
     resp = last_client.get(
         "/api/v1/market/last",
-        params={"codes": "601318", "adjust": "qfq"},
+        params={"codes": "601318", "adjust": "split"},
         headers={"Authorization": "Bearer x"},
     )
     assert resp.status_code == 400
-    body = resp.json()
-    assert body["error"]["code"] == "invalid_parameter"
-    assert "qfq" in body["error"]["message"]
+    assert resp.json()["error"]["code"] == "invalid_parameter"
 
 
 def test_market_last_missing_codes(last_client):
@@ -472,4 +470,3 @@ def test_history_endpoint(monkeypatch):
     assert body["data"][0]["close"] == 55.46
     assert body["meta"]["adjust"] == "bfq"
     assert body["meta"]["truncated"] is False
-

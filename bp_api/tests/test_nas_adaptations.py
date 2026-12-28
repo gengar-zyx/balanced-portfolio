@@ -799,6 +799,43 @@ def test_post_close_watchdog_run_falls_back_when_flock_binary_missing(monkeypatc
     assert seen_cmd == [["python", "-c", "print(1)"]]
 
 
+def test_relax_bp_next_guard_allows_custom_db_but_keeps_postgres_and_pg_version():
+    # 上游 90_market_governance.sql 样式：同一 DO $$ 块内同时有 bp_next 护栏和 PG18 版本检查
+    sql_90 = (Path(__file__).resolve().parents[2] / "ddl" / "90_market_governance.sql").read_text(
+        encoding="utf-8"
+    )
+    relaxed_90 = migrator._relax_bp_next_guard(sql_90, "balanced_portfolio")
+    assert "RAISE EXCEPTION '90_market_governance.sql 仅允许在新库" not in relaxed_90
+    assert "server_version_num" in relaxed_90
+
+    # 99_timescale_compression_policies.sql 样式：剥离 IF 后保留压缩循环
+    sql_99 = (
+        Path(__file__).resolve().parents[2] / "ddl" / "99_timescale_compression_policies.sql"
+    ).read_text(encoding="utf-8")
+    relaxed_99 = migrator._relax_bp_next_guard(sql_99, "balanced_portfolio")
+    assert "只能用于 bp_next" not in relaxed_99
+    assert "FOR spec IN" in relaxed_99
+    assert "add_compression_policy" in relaxed_99
+
+    # 默认 postgres 库仍严格保留原护栏，不被放宽
+    assert migrator._relax_bp_next_guard(sql_90, "postgres") == sql_90
+
+    # 92_mcp_quota.sql（仅拒 postgres，不提 bp_next）保持原样
+    sql_92 = (Path(__file__).resolve().parents[2] / "ddl" / "92_mcp_quota.sql").read_text(
+        encoding="utf-8"
+    )
+    assert migrator._relax_bp_next_guard(sql_92, "balanced_portfolio") == sql_92
+
+    # 全部含 bp_next RAISE EXCEPTION 护栏的 ddl/*.sql 在 balanced_portfolio 上都能被剥离干净
+    for path in sorted((Path(__file__).resolve().parents[2] / "ddl").glob("*.sql")):
+        raw = path.read_text(encoding="utf-8")
+        if "bp_next" in raw and "current_database()" in raw and "RAISE EXCEPTION" in raw:
+            out = migrator._relax_bp_next_guard(raw, "balanced_portfolio")
+            assert out != raw
+            assert migrator._BP_NEXT_IF_GUARD_RE.search(out) is None
+
+
+
 def test_legacy_assets_and_watchdog_celery_tasks_and_schedules(monkeypatch):
     import importlib
     import subprocess
