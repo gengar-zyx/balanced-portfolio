@@ -562,6 +562,17 @@ def test_apply_database_guard_accepts_only_allowed_targets():
         assert mc.is_allowed_database(denied) is False
 
 
+def test_apply_database_guard_allows_balanced_portfolio_and_env_override(monkeypatch):
+    monkeypatch.delenv("BP_MACRO_ALLOWED_DATABASES", raising=False)
+    assert mc.is_allowed_database("balanced_portfolio") is True
+    assert mc.is_allowed_database("postgres") is False
+
+    monkeypatch.setenv("BP_MACRO_ALLOWED_DATABASES", "my_macro_db, postgres")
+    assert mc.is_allowed_database("my_macro_db") is True
+    assert mc.is_allowed_database("postgres") is False
+    assert mc.is_allowed_database("other_db") is False
+
+
 def test_error_messages_are_finite_and_catalog_has_versioned_derived_series():
     error = mc.ParseError("x" * 1000, source="cn")
     payload = error.as_dict()

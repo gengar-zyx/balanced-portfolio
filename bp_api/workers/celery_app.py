@@ -113,6 +113,16 @@ if _env_flag("BP_ENABLE_WATCHDOG_SCHEDULE", False):
         "schedule": crontab(minute="15,45", hour="16-22", day_of_week="1-5"),
     }
 
+# 宏观曲线每日增量同步：容器内替代宿主机 /etc/cron.d/bp-macro-curves。
+if _env_flag(
+    "BP_ENABLE_MACRO_CURVES_SCHEDULE",
+    _env_flag("BP_ENABLE_DAILY_AUDIT_SCHEDULE", False),
+):
+    _BEAT_SCHEDULE["macro-curves-daily"] = {
+        "task": "bp_api.sync_macro_curves",
+        "schedule": crontab(minute=15, hour=22),
+    }
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)

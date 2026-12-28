@@ -28,6 +28,7 @@ import csv
 import io
 import json
 import math
+import os
 import random
 import re
 import threading
@@ -1809,10 +1810,20 @@ def write_observations(conn: Any, rows: Sequence[Mapping[str, Any]]) -> int:
 
 
 def is_allowed_database(name: Optional[str]) -> bool:
-    """--apply 仅允许 bp_next、bp_next_*、bp_test。"""
-    if not name:
+    """--apply 允许 bp_next、bp_next_*、bp_test、balanced_portfolio，
+    或环境变量 BP_MACRO_ALLOWED_DATABASES 显式列出的非 postgres 业务库。
+    """
+    normalized = str(name or "").strip()
+    if not normalized or normalized == "postgres":
         return False
-    return re.fullmatch(r"(?:bp_next(?:_[A-Za-z0-9_]*)?|bp_test)", str(name)) is not None
+    if re.fullmatch(
+        r"(?:bp_next(?:_[A-Za-z0-9_]*)?|bp_test|balanced_portfolio)",
+        normalized,
+    ):
+        return True
+    extra_raw = os.getenv("BP_MACRO_ALLOWED_DATABASES", "")
+    extra = {item.strip() for item in extra_raw.split(",") if item.strip()}
+    return normalized in extra
 
 
 def verify_apply_target(conn: Any) -> None:

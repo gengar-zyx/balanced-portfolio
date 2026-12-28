@@ -514,3 +514,51 @@ def run_post_close_watchdog() -> dict:
         "breaches_after": breaches_after,
         "actions_count": len(actions),
     }
+
+
+@celery_app.task(name="bp_api.sync_macro_curves")
+def run_sync_macro_curves() -> dict:
+    """Docker/NAS 宏观曲线每日增量同步（子进程执行，结束后自动回收内存）。"""
+    import json as _json
+    import subprocess
+    import sys as _sys
+
+    proc = subprocess.run(
+        [_sys.executable, "-m", "scripts.sync_macro_curves", "--apply"],
+        capture_output=True,
+        text=True,
+        timeout=1200,
+        check=False,
+    )
+    payload: dict = {}
+    for line in reversed((proc.stdout or "").splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            obj = _json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            payload = obj
+            break
+    ok = proc.returncode == 0 and bool(payload.get("ok", True))
+    if not ok:
+        logger.error(
+            "宏观曲线同步异常(rc=%s): %s",
+            proc.returncode,
+            (proc.stderr or proc.stdout)[-800:],
+        )
+    else:
+        logger.info(
+            "宏观曲线同步完成: applied=%s sources=%s",
+            payload.get("applied"),
+            list((payload.get("sources") or {}).keys()) if isinstance(payload.get("sources"), dict) else [],
+        )
+    return {
+        "ok": ok,
+        "returncode": proc.returncode,
+        "applied": payload.get("applied"),
+        "sources": payload.get("sources"),
+        "errors": payload.get("errors"),
+    }

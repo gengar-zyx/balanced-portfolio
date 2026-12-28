@@ -945,3 +945,36 @@ def test_hk_stock_quotes_db_params_respects_container_env(monkeypatch):
         "user": "postgres",
         "password": "pw",
     }
+
+
+def test_macro_curves_celery_task_and_schedule(monkeypatch):
+    import importlib
+    import subprocess
+
+    from bp_api.workers import celery_app as celery_mod
+
+    seen_cmd: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        seen_cmd.append(list(cmd))
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"ok": true, "applied": true, "sources": {"treasury": {"rows_written": 10}}, "errors": []}\n',
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res = jobs.run_sync_macro_curves()
+    assert res["ok"] is True
+    assert res["applied"] is True
+    assert res["sources"] == {"treasury": {"rows_written": 10}}
+    assert seen_cmd[0][1:] == ["-m", "scripts.sync_macro_curves", "--apply"]
+
+    monkeypatch.setenv("BP_ENABLE_MACRO_CURVES_SCHEDULE", "true")
+    reloaded = importlib.reload(celery_mod)
+    try:
+        sched = reloaded.celery_app.conf.beat_schedule
+        assert sched["macro-curves-daily"]["task"] == "bp_api.sync_macro_curves"
+    finally:
+        monkeypatch.delenv("BP_ENABLE_MACRO_CURVES_SCHEDULE", raising=False)
+        importlib.reload(celery_mod)
