@@ -1,0 +1,134 @@
+name: Gitea Dev Docker Images (arm64)
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: gitea-dev-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker:
+    name: Build & Push (${{ matrix.target }}, arm64)
+    runs-on: macos-arm64
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: backend
+            image: balanced-portfolio-backend
+          - target: web
+            image: balanced-portfolio-web
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and push ${{ matrix.target }} (linux/arm64)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE_NAME: ${{ matrix.image }}
+          REGISTRY_OVERRIDE: ${{ vars.REGISTRY }}
+          REGISTRY_USERNAME: ${{ vars.REGISTRY_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          GITEA_AUTO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BP_SITE_URL: ${{ vars.BP_SITE_URL }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
+
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::docker command not found on runner PATH" >&2
+            exit 1
+          fi
+
+          # Preserve active Docker context socket before isolating DOCKER_CONFIG
+          if [ -z "${DOCKER_HOST:-}" ]; then
+            DETECTED_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+            if [ -n "$DETECTED_HOST" ]; then
+              export DOCKER_HOST="$DETECTED_HOST"
+            fi
+          fi
+
+          RAW_REGISTRY="${REGISTRY_OVERRIDE:-${GITHUB_SERVER_URL:-}}"
+          REGISTRY="${RAW_REGISTRY#https://}"
+          REGISTRY="${REGISTRY#http://}"
+          REGISTRY="${REGISTRY%%/*}"
+          if [ -z "$REGISTRY" ]; then
+            echo "::error::Unable to determine container registry host from vars.REGISTRY or GITHUB_SERVER_URL" >&2
+            exit 1
+          fi
+
+          OWNER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="${REGISTRY}/${OWNER}/${IMAGE_NAME}"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          LOGIN_USER="${REGISTRY_USERNAME:-${GITHUB_ACTOR:-${OWNER}}}"
+          LOGIN_TOKEN="${REGISTRY_TOKEN:-${GITEA_AUTO_TOKEN:-}}"
+          if [ -z "$LOGIN_TOKEN" ]; then
+            echo "::error::No registry token available; configure secrets.REGISTRY_TOKEN with write:package permission" >&2
+            exit 1
+          fi
+
+          TMP_DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DOCKER_CONFIG"' EXIT
+
+          # Isolate DOCKER_CONFIG to avoid macOS osxkeychain errSecInteractionNotAllowed
+          # and avoid modifying the runner's ~/.docker/config.json.
+          python3 -c '
+          import json, os, sys
+          dst = sys.argv[1]
+          src = os.path.expanduser("~/.docker/config.json")
+          cfg = {"auths": {}}
+          try:
+              with open(src, "r", encoding="utf-8") as f:
+                  loaded = json.load(f)
+              if isinstance(loaded, dict) and "cliPluginsExtraDirs" in loaded:
+                  cfg["cliPluginsExtraDirs"] = loaded["cliPluginsExtraDirs"]
+          except Exception:
+              pass
+          with open(os.path.join(dst, "config.json"), "w", encoding="utf-8") as f:
+              json.dump(cfg, f)
+          ' "$TMP_DOCKER_CONFIG"
+
+          if [ -d "$HOME/.docker/cli-plugins" ]; then
+            ln -s "$HOME/.docker/cli-plugins" "$TMP_DOCKER_CONFIG/cli-plugins"
+          fi
+
+          export DOCKER_CONFIG="$TMP_DOCKER_CONFIG"
+
+          printf '%s' "$LOGIN_TOKEN" | docker login "$REGISTRY" -u "$LOGIN_USER" --password-stdin
+
+          BUILD_ARGS=(
+            --build-arg "BP_API_BASE=http://api:8000"
+          )
+          if [ -n "${BP_SITE_URL:-}" ]; then
+            BUILD_ARGS+=(--build-arg "BP_SITE_URL=${BP_SITE_URL}")
+          fi
+
+          SOURCE_URL="${GITHUB_SERVER_URL:-https://${REGISTRY}}/${GITHUB_REPOSITORY}"
+
+          DOCKER_BUILDKIT=1 docker build \
+            --platform linux/arm64 \
+            -f ./Dockerfile \
+            --target "$TARGET" \
+            "${BUILD_ARGS[@]}" \
+            --label "org.opencontainers.image.source=${SOURCE_URL}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.created=${CREATED}" \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:dev" \
+            -t "${IMAGE}:sha-${SHORT_SHA}" \
+            .
+
+          docker push "${IMAGE}:latest"
+          docker push "${IMAGE}:dev"
+          docker push "${IMAGE}:sha-${SHORT_SHA}"
+
+          docker rmi "${IMAGE}:sha-${SHORT_SHA}" >/dev/null 2>&1 || true
