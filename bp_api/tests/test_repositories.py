@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pandas as pd
 
+from bp_api import repositories as repo
 from bp_api.repositories import list_data_sources, upsert_asset_config
 from bp_api.schemas import AssetAdminIn, AssetProbeIn
 
@@ -135,3 +136,35 @@ def test_probe_admin_asset_empty_body_defaults_extra_params_dict():
     out, received = _run_probe(AssetProbeIn())
     assert out["ok"] is True
     assert received == [{}]
+
+
+def test_get_default_risk_free_rate_checks_regclass_without_aborting_tx():
+    """bp_admin_settings 表缺失时不得直接 SELECT 引发 UndefinedTable 中止外层 PG 事务。"""
+    executed: list[str] = []
+    rolled_back = False
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, _params=None):
+            executed.append(sql)
+
+        def fetchone(self):
+            return (None,)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def rollback(self):
+            nonlocal rolled_back
+            rolled_back = True
+
+    rf = repo.get_default_risk_free_rate(_Conn())
+    assert rf == repo.DEFAULT_RISK_FREE_RATE
+    assert executed == ["SELECT to_regclass('bp_admin_settings')"]
+    assert rolled_back is False

@@ -206,11 +206,15 @@ def test_symbol_not_found_is_not_unreachable_subclass():
 
 
 def test_global_index_sina_aliases_match_akshare_map():
-    """东财→新浪全球指数别名映射的目标键必须全部存在于 akshare 新浪映射表中。"""
-    from akshare.index.index_global_sina import index_global_sina_symbol_map
-
-    for em_name, sina_name in src._GLOBAL_INDEX_SINA_ALIASES.items():
-        assert sina_name in index_global_sina_symbol_map, f"{em_name} -> {sina_name} 不在新浪映射表中"
+    """零 akshare 全球指数兜底映射必须完整覆盖核心欧美/亚太指数且目标 ticker 合法。"""
+    required = ("标普500", "纳斯达克", "道琼斯", "日经225", "德国DAX30", "法国CAC40", "英国富时100")
+    for name in required:
+        assert src._GLOBAL_YAHOO_SYMBOL.get(name, "").startswith("^"), f"{name} 缺少 _GLOBAL_YAHOO_SYMBOL 映射"
+        assert src._GLOBAL_INDEX_YF_MAP.get(name, "").startswith("^"), f"{name} 缺少 _GLOBAL_INDEX_YF_MAP 映射"
+    for name, ticker in src._GLOBAL_YAHOO_SYMBOL.items():
+        assert isinstance(ticker, str) and ticker.startswith("^") and len(ticker) > 1, f"{name} -> {ticker!r} 非法"
+    for name, ticker in src._GLOBAL_INDEX_YF_MAP.items():
+        assert isinstance(ticker, str) and ticker.startswith("^") and len(ticker) > 1, f"{name} -> {ticker!r} 非法"
 
 
 def test_global_index_em_falls_back_to_sina_with_alias():

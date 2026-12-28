@@ -42,11 +42,19 @@ def get_default_risk_free_rate(conn: Optional[psycopg.Connection] = None) -> flo
         return DEFAULT_RISK_FREE_RATE
     try:
         with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('bp_admin_settings')")
+            exists_row = cur.fetchone()
+            if not exists_row or exists_row[0] is None:
+                return DEFAULT_RISK_FREE_RATE
             cur.execute(
                 "SELECT value FROM bp_admin_settings WHERE key = 'default_risk_free_rate' LIMIT 1"
             )
             row = cur.fetchone()
     except Exception:  # noqa: BLE001 - 测试桩或未迁移库无此表时安全回退
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         return DEFAULT_RISK_FREE_RATE
     if not row or row[0] is None:
         return DEFAULT_RISK_FREE_RATE
