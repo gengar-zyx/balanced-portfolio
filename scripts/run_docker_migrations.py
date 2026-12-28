@@ -60,6 +60,43 @@ def _relax_bp_next_guard(sql: str, db_name: str) -> str:
         sql,
     )
 
+
+_INDEX_CONCURRENTLY_RE = re.compile(
+    r"\b(CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b",
+    flags=re.IGNORECASE,
+)
+_NONEMPTY_HYPERTABLE_GUARD_RE = re.compile(
+    r"IF\s+has_rows\s+THEN\s+RAISE\s+EXCEPTION\s+'refusing to convert non-empty plain table[^']*'\s*,\s*spec\.tbl\s*;\s*END\s+IF\s*;",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_concurrently_for_tx(sql: str) -> str:
+    """在单事务迁移执行器内去掉 CREATE/DROP INDEX 的 CONCURRENTLY 关键字，
+    避免 PostgreSQL 报 ActiveSqlTransaction 错误（不改动上游 DDL 原文件）。
+    """
+    return _INDEX_CONCURRENTLY_RE.sub(r"\1", sql)
+
+
+def _relax_nonempty_hypertable_guard(sql: str) -> str:
+    """在既有非空普通表的 Docker/NAS 数据卷上跳过 ddl/89 的 hypertable 转换抛错，
+    同时保留对全新空表的 create_hypertable 转换以及末尾的覆盖索引创建。
+    """
+    return _NONEMPTY_HYPERTABLE_GUARD_RE.sub(
+        "IF has_rows THEN\n"
+        "                RAISE NOTICE '[docker-migrator] skip hypertable conversion for existing non-empty plain table %', spec.tbl;\n"
+        "                CONTINUE;\n"
+        "            END IF;",
+        sql,
+    )
+
+
+def _prepare_migration_sql(sql: str, db_name: str) -> str:
+    prepared = _relax_bp_next_guard(sql, db_name)
+    prepared = _strip_concurrently_for_tx(prepared)
+    prepared = _relax_nonempty_hypertable_guard(prepared)
+    return prepared
+
 # 旧版无账本表数据卷的自动基线探测（从高到低匹配，命中即认为 <= N 已应用）。
 BASELINE_SENTINELS: tuple[tuple[int, str], ...] = (
     (82, "public.bp_data_audit_daily"),
@@ -233,7 +270,7 @@ def run_migrations(
             if dry_run:
                 applied_now.append(path.name)
                 continue
-            sql = _relax_bp_next_guard(path.read_text(encoding="utf-8"), db_name)
+            sql = _prepare_migration_sql(path.read_text(encoding="utf-8"), db_name)
             digest = file_sha256(path)
             started = time.perf_counter()
             logger.info("执行迁移: %s", path.name)

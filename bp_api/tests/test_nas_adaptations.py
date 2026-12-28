@@ -835,6 +835,26 @@ def test_relax_bp_next_guard_allows_custom_db_but_keeps_postgres_and_pg_version(
             assert migrator._BP_NEXT_IF_GUARD_RE.search(out) is None
 
 
+def test_prepare_migration_sql_handles_concurrently_and_nonempty_plain_tables():
+    import re
+
+    ddl_dir = Path(__file__).resolve().parents[2] / "ddl"
+
+    sql_87 = (ddl_dir / "87_timescale_compression.sql").read_text(encoding="utf-8")
+    prepared_87 = migrator._prepare_migration_sql(sql_87, "balanced_portfolio")
+    assert re.search(r"CREATE\s+INDEX\s+CONCURRENTLY", prepared_87, re.IGNORECASE) is None
+    assert "CREATE INDEX IF NOT EXISTS idx_stock_quote_code_adj_date" in prepared_87
+    assert "CREATE INDEX IF NOT EXISTS idx_fund_nav_code_date" in prepared_87
+    assert "add_compression_policy" in prepared_87
+
+    sql_89 = (ddl_dir / "89_timescale_large_tables.sql").read_text(encoding="utf-8")
+    prepared_89 = migrator._prepare_migration_sql(sql_89, "balanced_portfolio")
+    assert "refusing to convert non-empty plain table" not in prepared_89
+    assert "CONTINUE;" in prepared_89
+    assert "create_hypertable" in prepared_89
+    assert "idx_stock_quote_trade_date_adjust_symbol" in prepared_89
+
+
 
 def test_legacy_assets_and_watchdog_celery_tasks_and_schedules(monkeypatch):
     import importlib
