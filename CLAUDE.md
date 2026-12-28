@@ -205,3 +205,5 @@ python scripts/apply_migration.py ddl/96_mvi_evidence.sql --db bp_next  # 51-99 
 飞书机器人命令由 `python -m bp_api.feishu_bot` 常驻长连接接收；回调只写 `bp_feishu_command_event` 并投递 Celery，实际查询与回复由 worker 执行，beat 每分钟兜底重试。
 
 双 MCP 共存约定：私有 FastAPI MCP（30 个组合/回测/资产/OTC 工具，`bp_agent_*` 令牌）可通过 `/mcp`（携带 `Authorization: Bearer bp_agent_*`）或专用路径 `/mcp/private` 访问；上游 Next.js 公开行情 MCP（14 个只读工具，`bp_mcp_*` / GitHub OAuth 2.1）通过 `/api/mcp` 或 `/mcp`（非 `bp_agent_*` 协议请求）访问。
+
+远程 Agent CLI（`bp_cli/` + `pyproject.toml` + `scripts/bp` + 同仓配套 `skills/bp-cli/`）：局域网单用户免鉴权模式下直接调用 FastAPI `/api/cli/*` 与现有 REST 端点（`bp_api/cli_api.py`），仅依赖 `httpx`；配置位于 `~/.config/bp-cli/config.json`（可通过 `--api-url` / `BP_API_URL` 覆盖）。

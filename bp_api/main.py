@@ -23,6 +23,7 @@ from . import (
     basket,
     baskets,
     cache,
+    cli_api,
     crypto_futures as crypto_futures_api,
     db,
     internal_guard,
@@ -145,6 +146,7 @@ market_extra.register_routes(app)
 market_risk.register_routes(app)
 data_health.register_routes(app)
 admin_tasks.register_routes(app)
+cli_api.register_routes(app)
 _stocks.register_routes(app)
 basket.register_routes(app)
 baskets.register_routes(app)

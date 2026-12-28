@@ -138,3 +138,21 @@ Apache-2.0（见 `LICENSE`）。本项目仅用于研究与学习，所有数据
 - **双 MCP 服务**：
   - **私有 FastAPI MCP**（组合/回测/资产/OTC 等 30 个工具，`bp_agent_*` 令牌）：`POST /mcp`（携带 `Authorization: Bearer bp_agent_*`）或专用路径 `/mcp/private`。
   - **上游公开行情 MCP**（14 个只读工具，`bp_mcp_*` / GitHub OAuth 2.1）：`POST /api/mcp` 或 `POST /mcp`（非 `bp_agent_*` 协议请求）。
+
+## 远程免鉴权 Agent CLI (`bp`)
+
+面向局域网/Tailscale 内笔记本远程调用的轻量纯 CLI 工具（替代 MCP 协议开销，统一整合两套 MCP 能力；配套 Skill 位于 `skills/bp-cli/`）：
+
+1. **NAS 服务端**：在 `.env` 设置 `BP_SINGLE_USER_MODE=true` 和 `BP_API_BIND_IP=0.0.0.0`（仅限内网/VPN，切勿暴露公网），然后重启 `api`。
+2. **笔记本安装（仅依赖 `httpx`，无需安装数据库/科学计算栈）**：
+   ```bash
+   pip install -e . --no-deps && pip install httpx pyyaml
+   # 或直接运行仓库内零安装入口: ./scripts/bp --help
+   ln -sfn "$(pwd)/skills/bp-cli" ~/.agents/skills/bp-cli
+   ```
+3. **配置并验证**：
+   ```bash
+   bp config set-url http://<nas-ip>:8000
+   bp doctor
+   bp portfolio list
+   ```
