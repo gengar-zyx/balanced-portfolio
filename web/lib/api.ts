@@ -805,7 +805,7 @@ async function sessionFetch<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = res.statusText;
     try {
       const body = await res.json();
-      detail = body.detail || detail;
+      detail = body.detail || body.error || detail;
     } catch {
       /* noop */
     }
@@ -857,7 +857,7 @@ async function req<T>(path: string, init?: RequestInit, retried = false): Promis
     let detail: unknown = res.statusText;
     try {
       const body = await res.json();
-      detail = body.detail || detail;
+      detail = body.detail || body.error || detail;
     } catch {
       /* noop */
     }

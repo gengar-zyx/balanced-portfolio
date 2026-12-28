@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildFastApiUrl,
   decideProxyRoute,
@@ -6,11 +6,16 @@ import {
   isNextOwnedApi,
   isSafePathname,
   isSafeSearch,
+  isSecureCookieRequest,
   requiresSameOriginMutation,
   resolveTrustedApiBase,
   sanitizeForwardHeaders,
   wellKnownRewritePath,
 } from "./proxy-routing";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function route(
   method: string,
@@ -412,5 +417,46 @@ describe("same-origin mutation policy", () => {
     expect(requiresSameOriginMutation("POST", "/api/revalidate/crypto")).toBe(false);
     expect(requiresSameOriginMutation("POST", "/api/revalidate/valuation")).toBe(false);
     expect(requiresSameOriginMutation("POST", "/api/revalidate/other")).toBe(true);
+  });
+});
+
+describe("isSecureCookieRequest", () => {
+  it("respects x-forwarded-proto over nextUrl.protocol and NODE_ENV", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    expect(
+      isSecureCookieRequest({
+        headers: new Headers({ "x-forwarded-proto": "https, http" }),
+        nextUrl: { protocol: "http:" },
+      }),
+    ).toBe(true);
+    expect(
+      isSecureCookieRequest({
+        headers: new Headers({ "x-forwarded-proto": "http" }),
+        nextUrl: { protocol: "https:" },
+      }),
+    ).toBe(false);
+  });
+
+  it("handles HTTP LAN and HTTPS site URLs in production", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BP_SITE_URL", "http://192.168.50.86:38421");
+    expect(
+      isSecureCookieRequest({ headers: new Headers(), nextUrl: { protocol: "http:" } }),
+    ).toBe(false);
+    expect(isSecureCookieRequest()).toBe(false);
+
+    vi.stubEnv("BP_SITE_URL", "https://xushilu.com");
+    expect(
+      isSecureCookieRequest({ headers: new Headers(), nextUrl: { protocol: "http:" } }),
+    ).toBe(true);
+    expect(isSecureCookieRequest()).toBe(true);
+  });
+
+  it("returns false for plain http requests when BP_SITE_URL is unset", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BP_SITE_URL", "");
+    expect(
+      isSecureCookieRequest({ headers: new Headers(), nextUrl: { protocol: "http:" } }),
+    ).toBe(false);
   });
 });

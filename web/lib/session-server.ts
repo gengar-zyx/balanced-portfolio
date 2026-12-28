@@ -1,4 +1,5 @@
 import { cookies } from "next/headers";
+import { isSecureCookieRequest } from "@/lib/proxy-routing";
 
 export const SESSION_COOKIE = "bp_session";
 export const INTERNAL_SECRET_HEADER = "X-Internal-Secret";
@@ -30,7 +31,7 @@ export function internalHeaders(extra?: Record<string, string>): Record<string, 
 }
 
 export function sessionCookieOptions() {
-  const secure = process.env.NODE_ENV === "production";
+  const secure = isSecureCookieRequest();
   return {
     httpOnly: true,
     sameSite: "lax" as const,

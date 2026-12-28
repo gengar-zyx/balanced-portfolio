@@ -15,6 +15,7 @@ import {
   decideProxyRoute,
   isSafePathname,
   isSafeSearch,
+  isSecureCookieRequest,
   requiresSameOriginMutation,
   resolveTrustedApiBase,
   sanitizeForwardHeaders,
@@ -162,7 +163,7 @@ export async function proxy(request: NextRequest) {
         response.cookies.set(BFF_SIG_COOKIE, signed, {
           httpOnly: true,
           sameSite: "lax",
-          secure: process.env.NODE_ENV === "production",
+          secure: isSecureCookieRequest(request),
           path: "/",
           maxAge: BFF_SIG_TTL_SEC,
         });

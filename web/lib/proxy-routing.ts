@@ -481,3 +481,25 @@ export function sanitizeForwardHeaders(
   if (secret) out.set("x-internal-secret", secret);
   return out;
 }
+
+export function isSecureCookieRequest(request?: {
+  headers?: HeaderReader;
+  nextUrl?: { protocol?: string };
+}): boolean {
+  const forwardedProto = request?.headers
+    ?.get("x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwardedProto === "https") return true;
+  if (forwardedProto === "http") return false;
+
+  if (request?.nextUrl?.protocol === "https:") return true;
+
+  const siteUrl = process.env.BP_SITE_URL?.trim().toLowerCase();
+  if (siteUrl?.startsWith("https://")) return true;
+  if (siteUrl?.startsWith("http://")) return false;
+
+  if (request?.nextUrl?.protocol === "http:") return false;
+  return process.env.NODE_ENV === "production";
+}

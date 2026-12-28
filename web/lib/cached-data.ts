@@ -3,6 +3,7 @@ import type { Asset, BacktestResult, CryptoCorrelationResponse } from "./api";
 import {
   apiBase,
   internalHeaders,
+  isSingleUserMode,
   readSessionClaims,
   readSessionToken,
 } from "./session-server";
@@ -69,10 +70,11 @@ export async function getCachedCryptoCorrelation(): Promise<CryptoCorrelationRes
 /** 解析登录用户在 /dashboard 无 id 时的默认组合 id(服务端重定向用)。 */
 export async function resolveDefaultPortfolioId(): Promise<number | null> {
   const token = await readSessionToken();
-  if (!token) return null;
+  const singleUser = isSingleUserMode();
+  if (!token && !singleUser) return null;
   try {
     const res = await fetch(`${apiBase()}/api/portfolios`, {
-      headers: internalHeaders({ Authorization: `Bearer ${token}` }),
+      headers: internalHeaders(token ? { Authorization: `Bearer ${token}` } : undefined),
       cache: "no-store",
     });
     if (!res.ok) return null;
@@ -80,12 +82,15 @@ export async function resolveDefaultPortfolioId(): Promise<number | null> {
       portfolios?: Array<{ portfolio_id: number; is_demo: boolean }>;
     };
     const list = data?.portfolios ?? [];
-    const claims = await readSessionClaims();
     const firstDemo = list.find((p) => p.is_demo);
+    const firstOwn = list.find((p) => !p.is_demo);
+    if (singleUser) {
+      return firstOwn?.portfolio_id ?? firstDemo?.portfolio_id ?? null;
+    }
+    const claims = await readSessionClaims();
     if (claims?.role === "admin") {
       return firstDemo ? firstDemo.portfolio_id : null;
     }
-    const firstOwn = list.find((p) => !p.is_demo);
     if (firstOwn) return firstOwn.portfolio_id;
     return firstDemo ? firstDemo.portfolio_id : null;
   } catch {
